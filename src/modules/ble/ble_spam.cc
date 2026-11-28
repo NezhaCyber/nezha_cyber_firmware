@@ -383,7 +383,8 @@ enum BleSpamAttackType {
     BLE_SPAM_ATTACK_WINDOWS_SWIFT_PAIR,
     BLE_SPAM_ATTACK_SAMSUNG,
     BLE_SPAM_ATTACK_BLE_BEACON,
-    BLE_SPAM_ATTACK_RANDOM_ALL
+    BLE_SPAM_ATTACK_RANDOM_ALL,
+    BLE_SPAM_ATTACK_CHAOS
 };
 
 #define BLE_SPAM_MAX_CUSTOM_NAMES 20
@@ -510,7 +511,8 @@ static const BleSpamAttackOption BLE_SPAM_ATTACK_OPTIONS[] = {
     {BLE_SPAM_ATTACK_WINDOWS_SWIFT_PAIR,    "Windows Swift Pair"   },
     {BLE_SPAM_ATTACK_SAMSUNG,               "Samsung BLE Spam"     },
     {BLE_SPAM_ATTACK_BLE_BEACON,            "BLE Beacon Spam"      },
-    {BLE_SPAM_ATTACK_RANDOM_ALL,            "Random / All"         }
+    {BLE_SPAM_ATTACK_RANDOM_ALL,            "Random / All"         },
+    {BLE_SPAM_ATTACK_CHAOS,                 "Chaos Mode"           }
 };
 
 #if !defined(LITE_VERSION)
@@ -1146,7 +1148,8 @@ static const char *bleSpamGetDeviceName(BleSpamAttackType type, int index) {
             if (index == addNewIdx) return "+ Add New Custom Name";
             return "Beacon";
         }
-        case BLE_SPAM_ATTACK_RANDOM_ALL:
+        case BLE_SPAM_ATTACK_RANDOM_ALL: return "Random / All";
+        case BLE_SPAM_ATTACK_CHAOS: return "Chaos Mode";
         default: return "Random / All";
     }
 }
@@ -1561,7 +1564,7 @@ static void bleSpamDeinitAdvertiser() {
     // torn-down mutex and crashes (Load access fault seen on ESP32-C5).
     NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
 #endif
-    // FIX: Always deinit - self-contained module
+    // Always deinit - self-contained module
     BLEDevice::deinit();
 }
 
@@ -1636,13 +1639,20 @@ bleSpamSendTick(BleSpamRunState &state, const BleSpamConfig &config, const BleSp
         BleSpamAttackType attackType = selection.attack_type;
         int deviceIndex = selection.device_index;
 
-        if (selection.attack_type == BLE_SPAM_ATTACK_RANDOM_ALL) {
+        bool chaos = (selection.attack_type == BLE_SPAM_ATTACK_CHAOS);
+        if (selection.attack_type == BLE_SPAM_ATTACK_RANDOM_ALL || chaos) {
             bleSpamPickRandomSelection(attackType, deviceIndex);
         }
 
         uint8_t nextMac[6];
-        if (bleSpamGetNextMac(state, config.mac_rand_mode, nextMac)) {
+        // Chaos Mode forces per-packet MAC randomisation regardless of MAC Rand setting
+        BleSpamMacRandMode macMode = chaos ? BLE_SPAM_MAC_EVERY_PACKET : config.mac_rand_mode;
+        if (bleSpamGetNextMac(state, macMode, nextMac)) {
             bleSpamRestartAdvertiserForMac(state, config, nextMac);
+        }
+        if (chaos) {
+            // Chaos Mode also jitters TX power on every packet
+            bleSpamApplyTxPower(static_cast<BleSpamTxPower>(esp_random() % 4));
         }
 
         // pAdvertising is guaranteed non-null here (outer condition). MAC rotation
@@ -2269,7 +2279,7 @@ static void bleSpamMenuUi() {
         selection.device_index = 0;
 
         // Types that go straight to config without a device list
-        if (selection.attack_type == BLE_SPAM_ATTACK_RANDOM_ALL) {
+        if (selection.attack_type == BLE_SPAM_ATTACK_RANDOM_ALL || selection.attack_type == BLE_SPAM_ATTACK_CHAOS) {
             while (true) {
                 bool startAttack = bleSpamConfigScreen(selection, config, configChanged);
                 bleSpamSaveConfig(config);

@@ -154,6 +154,23 @@
 #define UI_COLOR_NEZHA_LOTUS_SEC 0xFD68        // Pure OLED amber-gold
 #define UI_COLOR_NEZHA_LOTUS_BG 0x0000
 
+// Extra 哪吒 (Nezha) theme packs
+#define UI_COLOR_MU_WANG_FLAME_PRI 0xE1C5      // Mu Wang heartfire crimson
+#define UI_COLOR_MU_WANG_FLAME_SEC 0xFD88      // Blazing ember gold
+#define UI_COLOR_MU_WANG_FLAME_BG 0x1841       // Volcanic charcoal
+#define UI_COLOR_CINNABAR_ARMOR_PRI 0xD145     // Cinnabar armor vermilion
+#define UI_COLOR_CINNABAR_ARMOR_SEC 0xFE8C     // Wind-fire gold trim
+#define UI_COLOR_CINNABAR_ARMOR_BG 0x1041      // Obsidian lacquer
+#define UI_COLOR_LOTUS_PEDESTAL_PRI 0xC169     // Lotus-pedestal rose-crimson
+#define UI_COLOR_LOTUS_PEDESTAL_SEC 0xFF11     // Rebirth amber
+#define UI_COLOR_LOTUS_PEDESTAL_BG 0x1042      // Ink-violet dusk
+#define UI_COLOR_WIND_FIRE_SWORD_PRI 0xFB43    // Wind-fire sword orange
+#define UI_COLOR_WIND_FIRE_SWORD_SEC 0xFF09    // Blazing spear gold
+#define UI_COLOR_WIND_FIRE_SWORD_BG 0x1040     // Scorched umber
+#define UI_COLOR_DEMON_SEA_PRI 0x269D          // Demon-sea rage cyan
+#define UI_COLOR_DEMON_SEA_SEC 0xFA71          // Rift magenta
+#define UI_COLOR_DEMON_SEA_BG 0x00A3           // Abyssal teal
+
 // Modern Hacker / Cyberpunk Theme Presets
 #define UI_COLOR_CYBER_CYAN_PRI 0x07FF
 #define UI_COLOR_CYBER_CYAN_SEC 0x5EBD
@@ -318,6 +335,14 @@ static constexpr NezhaThemePack NEZHA_THEME_PACKS[] = {
     {"Shen Gongbao",         "Shadow leopard scheme",    UI_COLOR_SHEN_GONGBAO_PRI,         UI_COLOR_SHEN_GONGBAO_SEC,         UI_COLOR_SHEN_GONGBAO_BG,         5, 2, 0x28E8A0},
     {"Wuliang Immortal",     "Gilded celestial elder",   UI_COLOR_WULIANG_IMMORTAL_PRI,     UI_COLOR_WULIANG_IMMORTAL_SEC,     UI_COLOR_WULIANG_IMMORTAL_BG,     2, 2, 0xE8D040},
     {"Nezha Crimson",        "Pure OLED demon crimson",  UI_COLOR_NEZHA_CRIMSON_PRI,        UI_COLOR_NEZHA_CRIMSON_SEC,        UI_COLOR_NEZHA_CRIMSON_BG,        4, 2, 0xFF2820},
+    /*
+     * Five extra 哪吒 (Nezha) theme packs.
+     */
+    {"Mu Wang Flame",        "Red-boy heartfire",        UI_COLOR_MU_WANG_FLAME_PRI,        UI_COLOR_MU_WANG_FLAME_SEC,        UI_COLOR_MU_WANG_FLAME_BG,       1, 1, 0xFF3020},
+    {"Cinnabar Armor",       "Cinnabar-scaled defense",  UI_COLOR_CINNABAR_ARMOR_PRI,       UI_COLOR_CINNABAR_ARMOR_SEC,       UI_COLOR_CINNABAR_ARMOR_BG,      2, 1, 0xD02020},
+    {"Lotus Pedestal",       "Rise from the lotus",      UI_COLOR_LOTUS_PEDESTAL_PRI,       UI_COLOR_LOTUS_PEDESTAL_SEC,       UI_COLOR_LOTUS_PEDESTAL_BG,      2, 1, 0xFF4688},
+    {"Wind-Fire Sword",      "Piercing wind-fire edge",  UI_COLOR_WIND_FIRE_SWORD_PRI,      UI_COLOR_WIND_FIRE_SWORD_SEC,      UI_COLOR_WIND_FIRE_SWORD_BG,     1, 1, 0xFF7000},
+    {"Demon Sea",            "Rage of the demon sea",    UI_COLOR_DEMON_SEA_PRI,            UI_COLOR_DEMON_SEA_SEC,            UI_COLOR_DEMON_SEA_BG,           5, 2, 0x20E0FF},
 };
 
 static constexpr int NEZHA_THEME_COUNT = sizeof(NEZHA_THEME_PACKS) / sizeof(NEZHA_THEME_PACKS[0]);

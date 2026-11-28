@@ -201,7 +201,7 @@ install: ## Build & flash from source (or pass RELEASE=vX.Y.Z / CHANNEL=beta to 
 			python3 tools/install_firmware.py --check-bin "$(BIN)" --env "$(ENV)" $(if $(wildcard $(OTA_BIN)),--ota-bin "$(OTA_BIN)",); \
 		fi; \
 		echo "⚡ Flashing $(ENV) to $$ACTIVE_PORT..."; \
-		"$(PIO)" run -e "$(ENV)" -t upload -t nobuild --upload-port "$$ACTIVE_PORT"; \
+		"$(PIO)" run -e "$(ENV)" -t upload --upload-port "$$ACTIVE_PORT"; \
 		echo ""; \
 		echo "🎉 Flash complete! Press the Reset button (or power-cycle) on your device to boot Nezha Cyber."; \
 	fi
