@@ -1565,14 +1565,13 @@ static void bleSpamDeinitAdvertiser() {
     // torn-down mutex and crashes (Load access fault seen on ESP32-C5).
     NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);
 #endif
-    // FIX: Always deinit - self-contained module
+    // Always deinit - self-contained module
     BLEDevice::deinit();
 }
 
-// CHANGED: replaces the old bleSpamRestartAdvertiserForMac which did a full deinit/init.
-// Now we only stop advertising, swap the MAC at the interface level and tell the
-// NimBLE host (or Bluedroid GAP) about the new address, then let the caller
-// restart advertising normally. No stack teardown, no heap churn.
+// Stops advertising, swaps the MAC at the interface level and tells the NimBLE
+// host (or Bluedroid GAP) about the new address, then lets the caller restart
+// advertising normally. No stack teardown, no heap churn.
 static void
 bleSpamRestartAdvertiserForMac(BleSpamRunState &state, const BleSpamConfig &config, const uint8_t *mac) {
     if (pAdvertising) pAdvertising->stop();
@@ -1582,17 +1581,32 @@ bleSpamRestartAdvertiserForMac(BleSpamRunState &state, const BleSpamConfig &conf
 
 #ifdef CONFIG_BT_NIMBLE_ENABLED
     // NimBLE keeps its own copy of the random address in the host layer.
-    // ble_hs_id_set_rnd expects bytes in little-endian order (byte 0 = LSB of address).
-    // A valid random static address requires the two MSBs of the *most significant byte*
-    // (which is byte[5] in big-endian / byte[0] in little-endian) to be set to 11.
+    // ble_hs_id_set_rnd() expects a little-endian buffer (byte 0 = LSB of the
+    // on-air address, byte 5 = MSB); a valid random static address needs the
+    // two MSBs of byte 5 set to 11. Reverse `mac`, force 0xC0 on addr_le[5];
+    // feeding 0xC0 on byte 0 (or leaving byte 5 raw) makes NimBLE reject the
+    // address with BLE_HS_EINVAL and the previous MAC stays on air.
     uint8_t addr_le[6];
-    addr_le[0] = mac[5] | 0xC0; // MSB of address with random static bits set
+    addr_le[0] = mac[5];
     addr_le[1] = mac[4];
     addr_le[2] = mac[3];
     addr_le[3] = mac[2];
     addr_le[4] = mac[1];
-    addr_le[5] = mac[0];
-    ble_hs_id_set_rnd(addr_le);
+    addr_le[5] = mac[0] | 0xC0; // random static type bits on MSB
+    if (ble_hs_id_set_rnd(addr_le) != 0) {
+        // Transient HCI-layer error: regenerate once, keep previous MAC on failure.
+        uint8_t retryMac[6];
+        bleSpamFastRandomMac(retryMac);
+        addr_le[0] = retryMac[5];
+        addr_le[1] = retryMac[4];
+        addr_le[2] = retryMac[3];
+        addr_le[3] = retryMac[2];
+        addr_le[4] = retryMac[1];
+        addr_le[5] = retryMac[0] | 0xC0;
+        if (ble_hs_id_set_rnd(addr_le) != 0) {
+            Serial.println("[BLE Spam] ble_hs_id_set_rnd failed, keeping previous MAC");
+        }
+    }
     NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
 #else
     // Bluedroid: the GAP API handles the random address directly.
