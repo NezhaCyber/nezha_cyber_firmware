@@ -38,19 +38,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout portal & manifest tools only
+      - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            portal
-            tools
 
-      - name: Configure GitHub Pages
-        id: pages
-        uses: actions/configure-pages@v5
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Python
+        uses: actions/setup-python@v7
         with:
           node-version: "22"
           cache: "npm"

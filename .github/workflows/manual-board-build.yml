@@ -45,7 +45,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Cache PlatformIO toolchain (shared across boards & workflows)
+      - name: Cache PlatformIO
         uses: actions/cache@v6
         with:
           path: |
