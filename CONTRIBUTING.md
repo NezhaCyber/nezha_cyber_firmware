@@ -8,7 +8,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](./
 
 ## Development Workflow
 
-1. **Fork & Branch off `development`**: All Pull Requests **must** target the **`development`** branch (never `main` directly — the maintainer handles `development` → `main` promotion and releases). Create a descriptive feature branch off `development`:
+1. **Fork & Branch off `development`**: External contributors **must fork** this repository and open pull requests **strictly against the `development` branch** (never `main` directly). Create a descriptive feature branch off `development` in your fork:
    - `feat/<short-name>` for new features
    - `fix/<short-name>` for bug fixes
    - `ui/<short-name>` for UI / 哪吒魔童 theme improvements
@@ -21,6 +21,13 @@ By participating in this project, you agree to abide by our [Code of Conduct](./
    pio run -e lilygo-t-deck -e m5stack-cplus1_1
    ```
    > **4 MB Flash Budget Rule**: Heavy UI assets, large lookup tables, and extended locales should be guarded with `#if !defined(LITE_VERSION) && !defined(BRUCE_COMPACT_CJK_FONT)` so 4 MB targets (`m5stack-cplus1_1`, `CYD-*`) stay under their `0x3E8000` factory/OTA limit.
+
+## Fork-to-`development`-to-`main`, Security Scans & Approval
+
+- **Fork -> `development`:** external contributors open PRs **only** from a fork to `development`, never to `main`, and **never** rely on `pull_request_target`. Fork PRs run read-only `GITHUB_TOKEN`; no repository secrets are exposed.
+- **Automated security gate:** every PR runs `.github/workflows/security-scan.yml` (free, no API key): **Semgrep** (`p/security-audit`, `p/secrets`, `p/owasp-top-ten`), **Opengrep** (OSS SAST), **OSV-Scanner** (recursive, vulnerable **and malicious** dependencies), **Gitleaks** (leaked secrets/credentials), **cppcheck**, Python safety/syntax. It checks for **malicious backdoors**, leaks, bugs, and bad dependencies. PRs must pass before merge.
+- **Approval:** all PRs to `development` require **maintainer/admin approval** (1 approving review, dismissed on new push, last-push approval, Code Owners in `.github/CODEOWNERS`); `deletion`, `non-fast-forward`, strict required status checks (`security-scan`, CI); **no force-push**; contributors cannot merge.
+- **`development` -> `main`:** **only repository admins** promote `development` to `main`. Weekly, `.github/workflows/weekly-development-to-main.yml` runs a pre-merge safety gate then opens a PR; **admin/owner approval + green CI required; no auto-merge**; contributor PRs to `main` blocked. On `main`, after **all tests + security scans pass**, CI auto-tags `vX.Y.Z` (`Z+1`, `Z` 0..9 then `Y+1`, existing tags checked) and publishes a GitHub Release. `protect-main` / `protect-development` GitHub **branch rulesets** enforce this.
 
 ## Adding or Updating Translations (i18n)
 

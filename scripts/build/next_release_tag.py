@@ -4,10 +4,12 @@
 Rules:
 - Inspects existing `v<major>.<minor>.<patch>` git tags reachable in the repo.
 - If HEAD already carries a `v*` tag, sets `should_release=false` so CI stays idempotent.
-- Otherwise inspects commit subjects since the latest SemVer tag:
-  - `feat` / `feat(...)` / breaking change -> minor bump (`vX.(Y+1).0`)
-  - other commits (`fix`, `perf`, `ui`, `chore`, etc.) -> patch bump (`vX.Y.(Z+1)`)
-- Falls back to `v1.0.0` (or `v1.1.0` if `v1.0.0` already exists) cleanly.
+- Otherwise, on `main`, after all tests pass, auto-tag the next `vX.Y.Z`.
+- Version policy: `vX.Y.Z` -> `vX.Y.(Z+1)`; `Z` runs 0..9 then rolls `Y +1, Z=0`
+  (`vX.Y.9` -> `vX.(Y+1).0`). Explicit `--bump major|minor|patch` still available;
+  `auto` uses the Z +1 / 0..9 -> Y +1 rollover. Existing tags are checked:
+  already-tagged HEAD -> no-op; colliding computed tag -> keep bumping until free.
+- Falls back to `v1.0.0` when no prior `vX.Y.Z` exists.
 """
 
 from __future__ import annotations
@@ -84,17 +86,19 @@ def compute_next_version(
         return (major + 1, 0, 0)
     if bump == "minor":
         return (major, minor + 1, 0)
+    # Patch policy: bump Z by +1; Z runs 0..9 then rolls Y +1, Z=0.
+    # vX.Y.Z -> vX.Y.(Z+1); vX.Y.9 -> vX.(Y+1).0
     if bump == "patch":
-        return (major, minor, patch + 1)
+        return _bump_patch(major, minor, patch)
+    # auto (main-branch CI): always Z +1 with the same 0..9 -> Y +1 rollover.
+    return _bump_patch(major, minor, patch)
 
-    has_feat = any(
-        re.match(r"^(feat)(\([^)]*\))?!?:", s, re.IGNORECASE)
-        or re.match(r"^[a-z]+(\([^)]*\))?!:", s, re.IGNORECASE)
-        for s in subjects
-    )
-    if has_feat:
+
+def _bump_patch(major: int, minor: int, patch: int) -> tuple[int, int, int]:
+    nxt = patch + 1
+    if nxt > 9:
         return (major, minor + 1, 0)
-    return (major, minor, patch + 1)
+    return (major, minor, nxt)
 
 
 def main() -> int:
@@ -129,10 +133,11 @@ def main() -> int:
             suffix = args.prerelease_suffix.lstrip("-")
             next_tag = f"{next_tag}-{suffix}"
 
-        # Avoid colliding with an existing tag of the same name
+        # Avoid colliding with an existing tag of the same name: keep Z +1
+        # with the same 0..9 -> Y +1 rollover until a free vX.Y.Z is found.
         existing_all = set(run_git(["tag", "-l"], repo).splitlines())
         while next_tag in existing_all:
-            next_ver = (next_ver[0], next_ver[1], next_ver[2] + 1)
+            next_ver = _bump_patch(next_ver[0], next_ver[1], next_ver[2])
             next_tag = f"v{next_ver[0]}.{next_ver[1]}.{next_ver[2]}"
             if args.prerelease_suffix:
                 next_tag = f"{next_tag}-{args.prerelease_suffix.lstrip('-')}"
