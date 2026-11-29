@@ -818,6 +818,14 @@ void playTone(unsigned int frequency, unsigned long duration, short waveType, Pl
     _setup_codec_speaker(false);
 }
 
+#else
+// playTone() is declared for every board in audio.h, but the I2S implementation above
+// only exists with HAS_SPEAKER. Boards without one must still link: delegate to _tone(),
+// which already falls back to the buzzer (or a no-op when no buzzer pin is configured).
+// waveType is unused because a buzzer can only emit a square wave.
+void playTone(unsigned int frequency, unsigned long duration, short, PlaybackMode mode) {
+    _tone(frequency, duration, mode);
+}
 #endif
 
 #if defined(HAS_SPEAKER) && defined(ARDUINO_M5STACK_CARDPUTER)
