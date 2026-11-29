@@ -134,6 +134,12 @@ jobs:
         with:
           python-version: "3.11"
 
+      # No restore-keys here on purpose. A prefix fallback restores packages that
+      # were installed from an older platformio.ini and then saves them under the
+      # new key, which is how the release matrix ended up linking m5stack-core2
+      # against a stale framework-arduinoespressif32-libs: its ESP32 IRAM layout
+      # (iram0_2_seg len 0x330000) overflows, while the pinned tarball lays out
+      # 0x400000 and fits at 81%. The -v2 suffix busts the already poisoned cache.
       - name: Cache PlatformIO
         uses: actions/cache@v6
         with:
@@ -142,9 +148,7 @@ jobs:
             ~/.platformio/.cache
             ~/.platformio/packages
             ~/.platformio/platforms
-          key: pio-toolchain-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-          restore-keys: |
-            pio-toolchain-${{ runner.os }}-
+          key: pio-toolchain-v2-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
 
       - name: Cache group libdeps & object buildcache
         uses: actions/cache@v6
