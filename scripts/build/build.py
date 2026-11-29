@@ -46,9 +46,11 @@ chip_arg = mcu if mcu else "esp32"
 
 def _merge_bins_callback(target, source, env):
     """
-    Post-action callback executed after firmware.bin is built.
-    Merges bootloader, partitions, and app into a single binary.
-    NOTE: This function signature must be (target, source, env) so SCons can call it.
+    Merges bootloader + partitions + app into one flashable NezhaCyber-<env>.bin.
+    Wired as a post-action on firmware.bin AND as an AlwaysBuild default alias,
+    so the merged .bin is produced even when firmware.bin is already up to date
+    (incremental rebuild / restored build cache would otherwise yield no .bin).
+    Signature must be (target, source, env) so SCons can invoke it.
     """
     # Check files
     missing = [p for p in [boot_bin, part_bin, app_bin] if not p.exists()]
@@ -131,8 +133,18 @@ def _merge_bins_callback(target, source, env):
                 )
                 env.Exit(1)
 
-# Automatically run after firmware.bin is generated
+# Always run after firmware.bin is generated (post-action only fires when it rebuilds)
 senv.AddPostAction(str(app_bin), _merge_bins_callback)
+
+# Guarantee the merged .bin exists on every `pio run`, including incremental
+# builds where firmware.bin is already up to date (AddPostAction would be skipped).
+_merge_alias = senv.Alias(
+    "nezha-merge-bin",
+    [str(boot_bin), str(part_bin), str(app_bin)],
+    _merge_bins_callback,
+)
+senv.AlwaysBuild(_merge_alias)
+senv.Default(_merge_alias)
 
 # Optional manual target: depend on the three binaries and run the same callback
 # Wrap it in a lambda so SCons can call it without (target, source, env) if needed.
