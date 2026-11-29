@@ -1,0 +1,107 @@
+name: Weekly development -> main (admin approval, pre-merge checks)
+
+# Before opening the weekly development -> main PR, run an explicit
+# "is anything bad?" gate: full host tests + firmware CI-grade checks +
+# secret-leak scan + static analysis + Python safety. NOT auto-merged: it still
+# requires admin/owner (CODEOWNERS) approval + green CI before any admin merges.
+# Direct pushes to main and contributor PRs to main are blocked by branch
+# protection; only an admin can approve & merge this PR.
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"  # Mondays 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  pre-merge-tests:
+    name: Pre-merge safety + regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: github.ref == 'refs/heads/development'
+    steps:
+      - name: Checkout development (full history + tags for release sanity)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: i18n / CJK tables + build-script syntax + HIL mock + host unit tests
+        run: |
+          python3 tools/gen_cjk_font.py --check-tables
+          python3 -m py_compile scripts/build/*.py tools/gen_cjk_font.py tools/gen_web_manifests.py tools/hil_smoke_test.py tools/*.py
+          python3 tools/hil_smoke_test.py --mock
+          bash test/run_tests.sh
+
+      - name: Release auto-tag sanity (vX.Y.Z, Z 0..9 -> Y+1, checks existing tags)
+        run: python3 scripts/build/next_release_tag.py --repo-dir .
+
+      - name: Secret-leak scan (Gitleaks, zero leaked secrets)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo" -w /repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 git \
+            --config=/repo/.gitleaks.toml --redact --verbose \
+            --report-format=sarif --report-path=/repo/gitleaks.sarif \
+            --log-opts="origin/main..origin/development" /repo
+          if [ -s gitleaks.sarif ]; then echo "::error::Gitleaks reported potential leaked secrets"; exit 1; fi
+
+      - name: Static analysis (cppcheck, no error-level diagnostics) + unsafe-pattern check
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck
+          cppcheck --enable=warning,performance,portability --error-exitcode=1 \
+            --inline-suppr --suppress=missingIncludeSystem --suppress=missingInclude \
+            --suppress=unmatchedSuppression --suppress=unusedFunction --std=c++17 --quiet \
+            src/ include/ 2>&1 | tee cppcheck-report.txt
+          if grep -rnE '\b(eval|exec)\s*\(|shell\s*=\s*True' scripts/build/ tools/; then
+            echo "::error::Unsafe dynamic execution in Python helpers"; exit 1; fi
+
+      - name: Firmware must still build (dual-tier) before weekly merge
+        run: |
+          pip install --disable-pip-version-check "platformio>=6.1,<7"
+          pio run -e lilygo-t-deck -e m5stack-cplus1_1
+
+  weekly-pr:
+    name: Open weekly development -> main PR (admin approval, no auto-merge)
+    needs: pre-merge-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.ref == 'refs/heads/development'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Open PR development -> main (admin approval required, no auto-merge)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch origin main development
+          if git diff --quiet origin/main origin/development; then
+            echo "development has no changes vs main; skipping."
+            exit 0
+          fi
+          EXISTING=$(gh pr list --repo "$REPO" --base main --head development --state open --json number --jq '.[0].number // empty' || true)
+          if [ -n "${EXISTING:-}" ]; then
+            echo "PR #$EXISTING already open development -> main; leaving it for admin approval."
+            exit 0
+          fi
+          gh pr create \
+            --repo "$REPO" \
+            --base main \
+            --head development \
+            --title "Weekly: development -> main" \
+            --body "Automated weekly PR. Pre-merge safety gate passed. Requires admin/owner approval + green CI. Contributors PR only to development."

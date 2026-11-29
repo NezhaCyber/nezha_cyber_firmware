@@ -1,0 +1,24 @@
+name: PR Target Gate
+
+# Contributors may only open PRs against `development`. PRs targeting `main`
+# are rejected here AND should be blocked by branch protection; the scheduled
+# weekly job is the only path development -> main, and it requires admin approval.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  target:
+    name: Require base = development
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if PR does not target development
+        if: github.base_ref != 'development'
+        run: |
+          echo "::error::Contributor PRs must target 'development', not '${{ github.base_ref }}'. Open your PR against development; development merges to main weekly with admin approval."
+          exit 1

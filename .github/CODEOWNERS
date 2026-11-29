@@ -1,0 +1,26 @@
+# CODEOWNERS — Nezha Cyber (哪吒网络安全)
+#
+# Every change requires review by a repo admin / maintainer (and you, the owner).
+# Combined with branch protection (require review from Code Owners; require
+# administrator approval; dismiss stale reviews; no force-push; no direct push to
+# development/main), contributors may only open PRs and cannot merge themselves.
+# Branch protection itself is configured in repo Settings -> Rules, not in-repo.
+#
+# Owner: 钟智强 (ctkqiang). Replace @ctkqiang with your org admin team as needed
+# (e.g. @<org>/admins). Only repo admins can grant/receive these approvals.
+
+* @ctkqiang
+
+# Build/CI, branch protection, releases: admin only
+/.github/                @ctkqiang
+/Makefile                @ctkqiang
+/platformio.ini          @ctkqiang
+/partitions/             @ctkqiang
+/scripts/build/          @ctkqiang
+
+# Security policy, licensing, contribution rules: admin only
+/LICENSE                 @ctkqiang
+/SECURITY.md             @ctkqiang
+/THIRD_PARTY.md          @ctkqiang
+/AGENTS.md               @ctkqiang
+/AGENTS_ZH.md            @ctkqiang
