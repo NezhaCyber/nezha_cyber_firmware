@@ -9,6 +9,7 @@ enum RadarInitialMode {
     RADAR_INIT_BLE = 2,
     RADAR_INIT_ALERTS = 3,
     RADAR_INIT_OPEN = 4,
+    RADAR_INIT_PERIMETER = 5,
 };
 
 enum RadarInitialView {

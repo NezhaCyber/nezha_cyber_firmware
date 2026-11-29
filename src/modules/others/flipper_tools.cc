@@ -152,8 +152,11 @@ static void saveTotpAccounts(const std::vector<TotpAccount> &list) {
 }
 
 static uint64_t currentUtcEpoch() {
+    // cplus_RTC / pcf85063_RTC expose getTimeStruct() only (no getEpoch()); mktime()
+    // with TZ unset yields UTC, matching how main.cc and settings.cc convert the RTC.
 #if defined(HAS_RTC)
-    long local = (long)_rtc.getEpoch();
+    struct tm localTm = _rtc.getTimeStruct();
+    long local = (long)mktime(&localTm);
 #else
     long local = (long)rtc.getEpoch();
 #endif

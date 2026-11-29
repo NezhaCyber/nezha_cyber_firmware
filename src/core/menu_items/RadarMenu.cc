@@ -14,6 +14,7 @@ void RadarMenu::optionsMenu() {
         {"EW Threat Console",    []() { radar_setup(RADAR_INIT_BOTH, RADAR_VIEW_THREAT); }    },
         {"Intel Table",          []() { radar_setup(RADAR_INIT_BOTH, RADAR_VIEW_TABLE); }     },
         {"Spectrum / Fox-Hunt",  []() { radar_setup(RADAR_INIT_BOTH, RADAR_VIEW_FOX_SPEC); }  },
+        {"Perimeter Watch 10m",  []() { radar_setup(RADAR_INIT_PERIMETER, RADAR_VIEW_SCOPE); }},
         {"Trackers & Alerts",    []() { radar_setup(RADAR_INIT_ALERTS, RADAR_VIEW_TABLE); }   },
         {"Locate / Triangulate", []() { radar_locate_setup(); }                               },
         {"Location State",       []() { bruceLocation.showLocationInfoScreen(); }             },

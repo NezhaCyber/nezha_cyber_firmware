@@ -1,5 +1,6 @@
 #if !defined(LITE_VERSION)
 #include "radar.h"
+#include "radar_metrics.h"
 
 #include "core/display.h"
 #if __has_include("core/i18n.h")
@@ -56,6 +57,17 @@ constexpr uint32_t RADAR_STALKER_MS = 45000;
 constexpr uint32_t RADAR_BLE_SCAN_MS = 2100;
 constexpr float RADAR_PI = 3.14159265f;
 constexpr float RADAR_TRIANGULATE_STEP_M = 2.0f;
+
+// Phosphor trail ring per contact and the 8-bit range encoding ceiling.
+constexpr size_t RADAR_TRAIL_LEN = 4;
+constexpr float RADAR_TRAIL_RANGE_M = 60.0f;
+// A perimeter entry sounds one short escalating burst instead of a repeating siren.
+constexpr uint32_t RADAR_ALARM_BURST_MS = 1600;
+constexpr uint32_t RADAR_ALARM_PIP_MS = 210;
+// A contact whose last measurement is older than this no longer reports a range rate.
+constexpr uint32_t RADAR_RATE_HOLD_MS = 2500;
+// Blips crossed by the sweep beam within this arc render at full phosphor brightness.
+constexpr float RADAR_SWEEP_PAINT_RAD = 0.20f;
 
 // Clean tactical radar palette (4-role semantic hierarchy, calm dark dish)
 constexpr uint16_t COL_SCOPE_BG = 0x0821;      // Calm deep obsidian dish
@@ -176,6 +188,18 @@ struct RadarTarget {
     int8_t rssi = -100;
     int8_t prevRssi = -100;
     int8_t peakRssi = -100;
+    // Measured kinematics (radar_metrics.h): filtered RSSI spread, the range
+    // error it propagates into, and a smoothed range rate; closure > 0 = closing.
+    float rssiSigmaDb = 0.0f;
+    float distSigmaM = 0.0f;
+    float closureMps = 0.0f;
+    uint32_t distUpdatedMs = 0;
+    uint8_t priority = 0;
+    bool insidePerimeter = false;
+    // Phosphor trail: RADAR_TRAIL_LEN coarse (angle, range) points, 8 bytes each.
+    uint8_t trailLen = 0;
+    uint8_t trailAngle[RADAR_TRAIL_LEN] = {0};
+    uint8_t trailRadius[RADAR_TRAIL_LEN] = {0};
     int8_t refRssi1m = -59;
     uint8_t channel = 0;
     uint8_t authMode = 0;
@@ -205,6 +229,9 @@ struct RadarContext {
     bool noiseFilter = true; // Suppress unnamed weak (< -80 dBm) generic BLE background noise
     bool geigerAudio = false;
     float rangeMaxM = 30.0f; // Real scope distance filter & zoom: 10m / 30m / 60m
+    radar_metrics::Propagation propagation = radar_metrics::Propagation::SUBURBAN;
+    float perimeterM = 0.0f;  // Armed alert radius (0 = disarmed, 5/10/15 m cycled)
+    uint32_t breachSeq = 0;   // Incremented on every new perimeter entry -> alarm burst
     uint32_t startMs = 0;
     int scopeCursor = 0;
     int scopeScroll = 0;
@@ -260,18 +287,40 @@ static String formatMac(const uint8_t mac[6]) {
     return String(buf);
 }
 
-static float estimateDistanceM(int8_t rssi, int8_t ref1m) {
-    float exponent = (float)(ref1m - rssi) / 25.0f;
-    float d = powf(10.0f, exponent);
-    if (d < 0.2f) d = 0.2f;
-    if (d > 60.0f) d = 60.0f;
-    return d;
+/*
+ * Phosphor-trail encoders. Trails live inside the fixed RadarTarget record, so
+ * each (angle, range) point is quantised to a byte pair: 1.4 deg and 24 cm at
+ * the 60 m ceiling, i.e. within one scope pixel at the default 30 m zoom.
+ */
+static uint8_t angleToTrailU8(float angleRad) {
+    float a = fmodf(angleRad, 2.0f * RADAR_PI);
+    if (a < 0.0f) a += 2.0f * RADAR_PI;
+    int q = (int)(a * (255.0f / (2.0f * RADAR_PI)) + 0.5f);
+    return (uint8_t)constrain(q, 0, 255);
 }
+
+static uint8_t rangeToTrailU8(float distM) {
+    int q = (int)((distM / RADAR_TRAIL_RANGE_M) * 255.0f + 0.5f);
+    return (uint8_t)constrain(q, 0, 255);
+}
+
+static float trailU8ToAngle(uint8_t q) { return (float)q * (2.0f * RADAR_PI / 255.0f); }
+
+static float trailU8ToRange(uint8_t q) { return (float)q * (RADAR_TRAIL_RANGE_M / 255.0f); }
 
 static String formatDistShort(float d) {
     char buf[10];
     if (d < 10.0f) snprintf(buf, sizeof(buf), "%.1fm", d);
     else snprintf(buf, sizeof(buf), "%.0fm", d);
+    return String(buf);
+}
+
+// Compact +-1 sigma companion for the range readout: "12.4m~3" = 12.4 m +- 3 m.
+static String formatSigmaShort(float sigmaM) {
+    char buf[8];
+    if (sigmaM < 1.0f) snprintf(buf, sizeof(buf), "<1");
+    else if (sigmaM < 100.0f) snprintf(buf, sizeof(buf), "%.0f", sigmaM);
+    else snprintf(buf, sizeof(buf), "99+");
     return String(buf);
 }
 
@@ -300,7 +349,8 @@ constexpr uint8_t RFLAG_ANY_ALERT =
 
 static bool isWeakUnnamedBle(const RadarTarget &t) {
     return t.type == RadarTargetType::BLE && t.category == RadarCategory::BLE_GENERIC &&
-           t.flags == 0 && t.name[0] == '\0' && t.subtype[0] == '\0' && t.rssi < -80;
+           t.flags == 0 && t.name[0] == '\0' && t.subtype[0] == '\0' && t.rssi < -80 &&
+           !t.insidePerimeter;
 }
 
 static bool isSameTarget(const RadarTarget &t, RadarTargetType type, const uint8_t mac[6]) {
@@ -318,6 +368,16 @@ static uint16_t categoryColor(RadarCategory cat, uint8_t flags = 0) {
         case RadarCategory::BLE_TRACKER: return TFT_RED;
         case RadarCategory::BLE_HACK: return TFT_ORANGE;
         default: return COL_BLE_NORM;
+    }
+}
+
+// Measured priority colour: critical red, high orange, low gold, clear muted.
+static uint16_t priorityColor(uint8_t priority) {
+    switch (priority) {
+        case 3: return TFT_RED;
+        case 2: return TFT_ORANGE;
+        case 1: return COL_QIANKUN_GOLD;
+        default: return uiTextMutedColor();
     }
 }
 
@@ -341,7 +401,9 @@ static const char *alertReasonText(uint8_t flags) {
 }
 
 static int targetPriorityScore(const RadarTarget &t) {
-    int sc = 0;
+    // The measured priority already folds in range, closure and perimeter state,
+    // so it dominates over the static signature weights below it.
+    int sc = (int)t.priority * 140;
     if (t.flags & RFLAG_EVIL_TWIN) sc += 500;
     if (t.flags & RFLAG_DRONE) sc += 400;
     if (t.flags & RFLAG_HACK_DEV) sc += 320;
@@ -651,8 +713,17 @@ static void radarUpsertTarget(
 
     int idx = (matchIdx >= 0) ? matchIdx : ((freeIdx >= 0) ? freeIdx : oldestIdx);
     RadarTarget &slot = ctx->targets[idx];
-    if (matchIdx >= 0) {
+    const bool newContact = (matchIdx < 0);
+    const uint32_t prevSeenMs = slot.lastSeenMs;
+    const float prevDistM = slot.distM;
+    bool breach = false;
+
+    if (!newContact) {
         slot.prevRssi = slot.rssi;
+        // Residual against the pre-update smoothed level measures the real frame
+        // spread; smoothing first would shrink it by the EMA weight every frame.
+        slot.rssiSigmaDb =
+            radar_metrics::filterRssiSigma(slot.rssiSigmaDb, (float)rssi - (float)slot.rssi);
         slot.rssi = (int8_t)((slot.rssi * 3 + rssi * 5) / 8);
         if (rssi > slot.peakRssi) slot.peakRssi = rssi;
         if (slot.seenCount < 65535) ++slot.seenCount;
@@ -670,6 +741,7 @@ static void radarUpsertTarget(
         slot.rssi = rssi;
         slot.prevRssi = rssi;
         slot.peakRssi = rssi;
+        slot.rssiSigmaDb = radar_metrics::kInitialRssiSigmaDb;
         slot.seenCount = 1;
         slot.firstSeenMs = now;
         // Map Wi-Fi targets loosely by channel sector so channel clusters stand out on scope
@@ -683,7 +755,15 @@ static void radarUpsertTarget(
     }
 
     slot.refRssi1m = ref1m;
-    slot.distM = estimateDistanceM(slot.rssi, slot.refRssi1m);
+    const float newDistM = radar_metrics::rssiToRangeM(slot.rssi, slot.refRssi1m, ctx->propagation);
+    if (!newContact && prevSeenMs != 0 && prevDistM > 0.0f) {
+        const float dtSec = (float)(now - prevSeenMs) / 1000.0f;
+        const float rawRate = radar_metrics::closureRateMps(prevDistM, newDistM, dtSec);
+        slot.closureMps = radar_metrics::filterClosureMps(slot.closureMps, rawRate);
+    }
+    slot.distM = newDistM;
+    slot.distSigmaM = radar_metrics::rangeSigmaM(newDistM, slot.rssiSigmaDb, ctx->propagation);
+    slot.distUpdatedMs = now;
     if (!slot.hasTriangulated) {
         slot.relX = slot.distM * cosf(slot.angleRad);
         slot.relY = -slot.distM * sinf(slot.angleRad);
@@ -710,12 +790,47 @@ static void radarUpsertTarget(
         slot.flags |= RFLAG_STALKER;
     }
 
+    // Armed perimeter: latch an entry so one hovering contact cannot retrigger the
+    // siren every sweep, and release it only once it is clearly outside again.
+    if (ctx->perimeterM > 0.0f && slot.distM <= ctx->perimeterM) {
+        if (!slot.insidePerimeter) {
+            slot.insidePerimeter = true;
+            ++ctx->breachSeq;
+            breach = true;
+        }
+    } else if (slot.distM > ctx->perimeterM * radar_metrics::kPerimeterHysteresis) {
+        slot.insidePerimeter = false;
+    }
+
+    slot.priority = (uint8_t)radar_metrics::gradeContact(
+        (slot.flags & RFLAG_ANY_ALERT) != 0, slot.insidePerimeter, slot.distM, slot.closureMps
+    );
+
+    // Phosphor trail: append the freshly plotted position, oldest sample first.
+    const float plotAngle = slot.hasTriangulated ? atan2f(-slot.relY, slot.relX) : slot.angleRad;
+    const uint8_t trailA = angleToTrailU8(plotAngle);
+    const uint8_t trailR = rangeToTrailU8(slot.distM);
+    if (slot.trailLen < RADAR_TRAIL_LEN) {
+        slot.trailAngle[slot.trailLen] = trailA;
+        slot.trailRadius[slot.trailLen] = trailR;
+        ++slot.trailLen;
+    } else {
+        memmove(slot.trailAngle, slot.trailAngle + 1, RADAR_TRAIL_LEN - 1);
+        memmove(slot.trailRadius, slot.trailRadius + 1, RADAR_TRAIL_LEN - 1);
+        slot.trailAngle[RADAR_TRAIL_LEN - 1] = trailA;
+        slot.trailRadius[RADAR_TRAIL_LEN - 1] = trailR;
+    }
+
     // Capture newly triggered high-priority threat flags for security event logging
     uint8_t newlyLogged = (slot.flags & (RFLAG_DRONE | RFLAG_STALKER | RFLAG_HACK_DEV | RFLAG_TRACKER)) &
                           ~slot.loggedFlags;
+    if (newlyLogged) slot.loggedFlags |= newlyLogged;
+    // Track acquisition is logged only for contacts that already grade significant,
+    // so the event ring stays a security timeline instead of a device census.
+    const bool logAcquire = newContact && newlyLogged == 0 && slot.priority >= 2;
+    const float loggedDistM = slot.distM;
     char logLabel[22] = {0};
-    if (newlyLogged) {
-        slot.loggedFlags |= newlyLogged;
+    if (newlyLogged || breach || logAcquire) {
         if (slot.name[0]) strncpy(logLabel, slot.name, sizeof(logLabel) - 1);
         else if (slot.subtype[0]) strncpy(logLabel, slot.subtype, sizeof(logLabel) - 1);
         else if (oui) strncpy(logLabel, oui, sizeof(logLabel) - 1);
@@ -751,6 +866,15 @@ static void radarUpsertTarget(
             snprintf(evBuf, sizeof(evBuf), "TRACKER: %.18s", logLabel);
             radarLogEvent(*ctx, TFT_RED, evBuf);
         }
+    }
+    if (breach) {
+        char evBuf[32];
+        snprintf(evBuf, sizeof(evBuf), "PERIM: %.18s %.1fm", logLabel, loggedDistM);
+        radarLogEvent(*ctx, TFT_RED, evBuf);
+    } else if (logAcquire) {
+        char evBuf[32];
+        snprintf(evBuf, sizeof(evBuf), "ACQ: %.18s %.1fm", logLabel, loggedDistM);
+        radarLogEvent(*ctx, TFT_CYAN, evBuf);
     }
 }
 
@@ -824,11 +948,9 @@ class RadarBleCallbacks : public NimBLEScanCallbacks {
 
 static RadarBleCallbacks s_radarBleCb;
 
+// True PPI plot radius: linear in distance, so range rings and blips share one scale.
 static int distToRadius(float distM, int maxR, float rangeMaxM = 30.0f) {
-    float span = max(5.0f, rangeMaxM);
-    float norm = log10f(1.0f + constrain(distM, 0.2f, span)) / log10f(1.0f + span);
-    int r = (int)(norm * (float)(maxR - 6)) + 4;
-    return constrain(r, 4, maxR - 3);
+    return radar_metrics::rangeToPixels(distM, rangeMaxM, maxR);
 }
 
 static const char *modeLabel(RadarMode mode) {
@@ -860,15 +982,27 @@ static const char *viewName(RadarView v, bool hasLocked) {
     }
 }
 
+/*
+ * Per-frame track housekeeping: age out silent contacts, decay a range rate that
+ * is no longer being refreshed, and re-grade priority so sorting, HUD and the
+ * alarm path all agree with the latest measurement.
+ */
 static void pruneStaleTargets(RadarContext &ctx) {
     uint32_t now = millis();
     portENTER_CRITICAL(&ctx.mux);
     for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) {
-        if (ctx.targets[i].active && (now - ctx.targets[i].lastSeenMs) > RADAR_STALE_MS) {
-            bool isLocked = ctx.hasLocked && isSameTarget(ctx.targets[i], ctx.lockedType, ctx.lockedMac);
-            if (!isLocked || (now - ctx.targets[i].lastSeenMs) > RADAR_STALE_MS * 2) {
-                ctx.targets[i].active = false;
-            }
+        RadarTarget &t = ctx.targets[i];
+        if (!t.active) continue;
+        if (now - t.distUpdatedMs > RADAR_RATE_HOLD_MS) {
+            t.closureMps *= 0.82f;
+            if (fabsf(t.closureMps) < 0.05f) t.closureMps = 0.0f;
+        }
+        t.priority = (uint8_t)radar_metrics::gradeContact(
+            (t.flags & RFLAG_ANY_ALERT) != 0, t.insidePerimeter, t.distM, t.closureMps
+        );
+        if ((now - t.lastSeenMs) > RADAR_STALE_MS) {
+            bool isLocked = ctx.hasLocked && isSameTarget(t, ctx.lockedType, ctx.lockedMac);
+            if (!isLocked || (now - t.lastSeenMs) > RADAR_STALE_MS * 2) t.active = false;
         }
     }
     portEXIT_CRITICAL(&ctx.mux);
@@ -942,9 +1076,10 @@ static void lockOnTarget(RadarContext &ctx, const RadarTarget &t) {
 }
 
 /*
- * VIEW 0: clean low-noise PPI radar scope renderer.
- * Draws a calm dish with 2 range rings, restrained sweep, real range-filtered
- * blips (3 shapes, 4 semantic colors), and crisp focus/lock reticles.
+ * VIEW 0: plan-position radar scope.
+ * Linear true-scale range rings, 30 deg bearing ticks, phosphor sweep paint with
+ * per-contact range trails, an armed perimeter ring, and real range-filtered
+ * blips (3 shapes, 4 semantic colors) with focus/lock reticles.
  */
 template <typename Canvas>
 static void drawTargetReticle(Canvas &c, int bx, int by, int b, uint16_t col) {
@@ -993,52 +1128,120 @@ static void drawRadarScopeCanvas(
         c.fillTriangle(cx, cy, x1, y1, x2, y2, sweepF1);
     }
 
-    // 3) Minimal range rings (10m: 2m/5m, 30m: 5m/15m, 60m: 10m/30m) + thin crosshairs
-    float innerM = (ctx.rangeMaxM <= 12.0f) ? 2.0f : ((ctx.rangeMaxM <= 35.0f) ? 5.0f : 10.0f);
-    float midM = (ctx.rangeMaxM <= 12.0f) ? 5.0f : ((ctx.rangeMaxM <= 35.0f) ? 15.0f : 30.0f);
-    int rIn = distToRadius(innerM, r, ctx.rangeMaxM);
-    int rMid = distToRadius(midM, r, ctx.rangeMaxM);
+    // 3) True-to-scale range rings: a PPI radius is linear in distance, so the
+    //    rings always sit at one third and two thirds of the selected range.
+    const float innerM = ctx.rangeMaxM / 3.0f;
+    const float midM = (2.0f * ctx.rangeMaxM) / 3.0f;
+    const int rIn = distToRadius(innerM, r, ctx.rangeMaxM);
+    const int rMid = distToRadius(midM, r, ctx.rangeMaxM);
 
     c.fillRect(cx - r + 2, cy, 2 * r - 3, 1, gridDim);
     c.drawFastVLine(cx, cy - r + 2, 2 * r - 3, gridDim);
     c.drawCircle(cx, cy, rIn, gridDim);
     c.drawCircle(cx, cy, rMid, gridDim);
 
-    // 4) Single clean outer bezel + 4 subtle cardinal ticks
+    // 4) Outer bezel plus 30 deg azimuth ticks. Bearing 000 is up, the same
+    //    convention as the triangulation fix, so a fixed contact plots true.
     c.drawCircle(cx, cy, r, gridMid);
-    c.drawFastVLine(cx, cy - r, 4, gridMid);
-    c.drawFastVLine(cx, cy + r - 3, 4, gridMid);
-    c.fillRect(cx - r, cy, 4, 1, gridMid);
-    c.fillRect(cx + r - 3, cy, 4, 1, gridMid);
+    if (r >= 46) {
+        for (int brg = 0; brg < 360; brg += 30) {
+            const bool major = ((brg % 90) == 0);
+            const float a = ((float)brg - 90.0f) * (RADAR_PI / 180.0f);
+            const int outer = r - 1;
+            const int inner = outer - (major ? 5 : 3);
+            c.drawLine(
+                cx + (int)(cosf(a) * (float)inner),
+                cy + (int)(sinf(a) * (float)inner),
+                cx + (int)(cosf(a) * (float)outer),
+                cy + (int)(sinf(a) * (float)outer),
+                major ? gridMid : gridDim
+            );
+        }
+    }
 
-    // 5) Restrained leading sweep line
+    // 5) Armed perimeter: dashed ring at the real alert radius, solid red while a
+    //    contact is inside it.
+    bool breached = false;
+    for (const auto &t : list) {
+        if (t.insidePerimeter) {
+            breached = true;
+            break;
+        }
+    }
+    if (ctx.perimeterM > 0.0f) {
+        const int pr = distToRadius(ctx.perimeterM, r, ctx.rangeMaxM);
+        const uint16_t pc = breached ? TFT_RED : blendColors(scopeBg, TFT_RED, 130);
+        constexpr int kDashes = 30;
+        for (int i = 0; i < kDashes; i += 2) {
+            const float a0 = (float)i * (2.0f * RADAR_PI / (float)kDashes);
+            const float a1 = a0 + (2.0f * RADAR_PI / (float)kDashes);
+            c.drawLine(
+                cx + (int)(cosf(a0) * (float)pr),
+                cy + (int)(sinf(a0) * (float)pr),
+                cx + (int)(cosf(a1) * (float)pr),
+                cy + (int)(sinf(a1) * (float)pr),
+                pc
+            );
+        }
+    }
+
+    // 6) Restrained leading sweep line
     int leadX = cx + (int)(cosf(sweepRad) * sweepR);
     int leadY = cy + (int)(sinf(sweepRad) * sweepR);
     c.drawLine(cx, cy, leadX, leadY, sweepLead);
 
-    // 6) Subtle range scale labels (only when dish is large enough)
+    // 7) Range and azimuth labels, only where the dish has room for them
     if (r >= 46) {
+        // Sub-12 m zoom needs one decimal so a ring label matches its true radius.
+        const char *ringFmt = (ctx.rangeMaxM <= 12.0f) ? "%.1fm" : "%.0fm";
         char ringLbl[8];
         c.setTextSize(1);
         c.setTextColor(gridMid);
-        snprintf(ringLbl, sizeof(ringLbl), "%.0fm", innerM);
+        snprintf(ringLbl, sizeof(ringLbl), ringFmt, innerM);
         c.drawString(ringLbl, cx + 3, cy - rIn + 2, 1);
-        snprintf(ringLbl, sizeof(ringLbl), "%.0fm", midM);
+        snprintf(ringLbl, sizeof(ringLbl), ringFmt, midM);
         c.drawString(ringLbl, cx + 3, cy - rMid + 2, 1);
 
         char rngBuf[8];
         snprintf(rngBuf, sizeof(rngBuf), "%.0fm", ctx.rangeMaxM);
-        c.setTextColor(uiTextMutedColor(), bg);
-        c.drawString(rngBuf, cx + r + 2 - (int)strlen(rngBuf) * LW, cy + r - 6, 1);
+        c.setTextColor(uiTextMutedColor());
+        c.drawString(rngBuf, cx + r - (int)strlen(rngBuf) * LW - 2, cy + r - LH - 6, 1);
+
+        c.setTextColor(gridMid);
+        c.drawString("000", cx - 3 * LW / 2, cy - r + 8, 1);
+        c.drawString("090", cx + r - 3 * LW - 3, cy + 3, 1);
+        c.drawString("180", cx - 3 * LW / 2, cy + r - LH - 8, 1);
+        c.drawString("270", cx - r + 4, cy + 3, 1);
     }
 
-    // 7) Plot targets: real range filter (distM <= rangeMaxM; alerts & locked/focused always shown)
+    // 8) Plot targets: real range filter (distM <= rangeMaxM; alerts & locked/focused always shown)
     const int maxNormalBlips = (r >= 46) ? 24 : 14;
     int normalPlotted = 0;
 
     int lockedIdx = -1;
     int focusedIdx = -1;
     int topAlertIdx = -1;
+
+    // Sweep paint: like a phosphor PPI, a contact is brightest while the beam
+    // crosses its slot and fades as the beam rotates away from it.
+    auto paintBlip = [&](uint16_t base, float drawAngle) -> uint16_t {
+        float delta = fmodf(drawAngle - sweepRad + 2.0f * RADAR_PI, 2.0f * RADAR_PI);
+        if (delta <= RADAR_SWEEP_PAINT_RAD) return blendColors(base, TFT_WHITE, 130);
+        if (delta <= RADAR_PI) return base;
+        return blendColors(base, scopeBg, 90);
+    };
+
+    // Phosphor trail: earlier plot positions of the same contact, oldest dimmest.
+    auto drawTrail = [&](const RadarTarget &t) {
+        for (uint8_t k = 0; k + 1 < t.trailLen; ++k) {
+            const float dist = trailU8ToRange(t.trailRadius[k]);
+            if (dist > ctx.rangeMaxM) continue;
+            const float ang = trailU8ToAngle(t.trailAngle[k]);
+            const int tr = distToRadius(dist, r, ctx.rangeMaxM);
+            const uint16_t tc = blendColors(scopeBg, sweepF1, (uint8_t)(50 + k * 40));
+            c.drawPixel(cx + (int)(cosf(ang) * (float)tr), cy + (int)(sinf(ang) * (float)tr), tc);
+        }
+    };
 
     // Pass 1: normal blips (back-to-front so closer/higher-priority targets sit on top)
     for (int i = (int)list.size() - 1; i >= 0; --i) {
@@ -1070,11 +1273,15 @@ static void drawRadarScopeCanvas(
         int bx = cx + (int)(cosf(drawAngle) * distPx);
         int by = cy + (int)(sinf(drawAngle) * distPx);
 
+        drawTrail(t);
         if (isWeakUnnamedBle(t)) {
             c.fillCircle(bx, by, 1, COL_WEAK_DOT);
         } else {
-            uint16_t col = categoryColor(t.category, t.flags);
+            uint16_t col = paintBlip(categoryColor(t.category, t.flags), drawAngle);
             drawCategoryGlyphTo(c, bx, by, t.category, col, t.flags);
+            // Close or closing contacts carry a priority halo so proximity reads
+            // at a glance even when the contact has no signature flags.
+            if (r >= 46 && t.priority >= 2) c.drawCircle(bx, by, 5, priorityColor(t.priority));
         }
     }
 
@@ -1087,7 +1294,8 @@ static void drawRadarScopeCanvas(
         float drawAngle = t.hasTriangulated ? atan2f(-t.relY, t.relX) : t.angleRad;
         int bx = cx + (int)(cosf(drawAngle) * distPx);
         int by = cy + (int)(sinf(drawAngle) * distPx);
-        uint16_t col = categoryColor(t.category, t.flags);
+        drawTrail(t);
+        uint16_t col = paintBlip(categoryColor(t.category, t.flags), drawAngle);
         drawCategoryGlyphTo(c, bx, by, t.category, col, t.flags);
     }
 
@@ -1142,7 +1350,7 @@ static void drawRadarScopeCanvas(
         drawPillLabel(bx, by, t, categoryColor(t.category, t.flags));
     }
 
-    // 8) Clean minimal center self-marker (2px dot so close targets are never obscured)
+    // 9) Clean minimal center self-marker (2px dot so close targets are never obscured)
     c.fillCircle(cx, cy, 2, bruceConfig.priColor);
     c.drawPixel(cx, cy, TFT_WHITE);
 }
@@ -1231,7 +1439,33 @@ static ScopeHudMetrics drawRadarHud(
     }
     y += LH + 6;
 
-    // 2) Compact inline legend (only on taller screens so the 3 shapes + 4 colors are self-explanatory)
+    // 2) Perimeter strip: only occupies space while armed, and turns red while a
+    //    contact sits inside the ring. Named contact = the highest-priority one.
+    bool breached = false;
+    const RadarTarget *leadBreach = nullptr;
+    for (const auto &t : list) {
+        if (!t.insidePerimeter) continue;
+        breached = true;
+        if (!leadBreach || t.priority > leadBreach->priority) leadBreach = &t;
+    }
+    if (ctx.perimeterM > 0.0f && y + LH + 4 <= hudY + hudH) {
+        const bool blinkOff = breached && ((millis() / 400) % 2 == 1);
+        const uint16_t stripBg = breached ? (blinkOff ? COL_ROW_SEL : TFT_RED) : COL_PANEL_BG;
+        tft.fillRect(hudX, y, hudW, LH + 4, stripBg);
+        String strip;
+        if (breached && leadBreach) {
+            strip = String("!") + formatDistShort(leadBreach->distM) + " " + targetDisplayName(*leadBreach);
+        } else {
+            char armedBuf[16];
+            snprintf(armedBuf, sizeof(armedBuf), "PERIM %.0fm", ctx.perimeterM);
+            strip = armedBuf;
+        }
+        tft.setTextColor(breached ? (blinkOff ? TFT_RED : TFT_WHITE) : muted, stripBg);
+        tft.drawString(strip.substring(0, max(6, (hudW - 6) / LW)), hudX + 3, y + 2, 1);
+        y += LH + 5;
+    }
+
+    // 3) Compact inline legend (only on taller screens so the 3 shapes + 4 colors are self-explanatory)
     if (hudH >= 124 && hudW >= 120) {
         int lx = hudX + 1;
         tft.fillRect(lx, y + 2, 4, 4, TFT_CYAN);
@@ -1253,7 +1487,7 @@ static ScopeHudMetrics drawRadarHud(
         y += LH + 3;
     }
 
-    // 3) Focused / Locked Target Detail Card (actionable intelligence at a glance)
+    // 4) Focused / Locked Target Detail Card (actionable intelligence at a glance)
     const bool compactCard = (hudH < 105);
     m.cardY = y;
     m.cardH = compactCard ? (LH * 2 + 11) : (LH * 3 + 17);
@@ -1301,36 +1535,31 @@ static ScopeHudMetrics drawRadarHud(
             tft.drawString(nm, cx, cy, 1);
             cy += LH + 3;
 
-            // Line 2: RSSI + Distance + Trend
+            // Line 2: RSSI + range with its measured +-1 sigma window + trend
             int pct = constrain((activeTarget->rssi + 95) * 100 / 60, 0, 100);
             uint16_t sigCol = (pct > 66) ? COL_TAC_GREEN : ((pct > 33) ? COL_QIANKUN_GOLD : TFT_RED);
             char trend = (activeTarget->rssi > activeTarget->prevRssi + 1)
                              ? '+'
                              : ((activeTarget->rssi < activeTarget->prevRssi - 1) ? '-' : ' ');
-            char sigLine[26];
+            char rangeTxt[18];
+            snprintf(
+                rangeTxt,
+                sizeof(rangeTxt),
+                "%s~%s",
+                formatDistShort(activeTarget->distM).c_str(),
+                formatSigmaShort(activeTarget->distSigmaM).c_str()
+            );
+            char sigLine[30];
             if (trend != ' ') {
-                snprintf(
-                    sigLine,
-                    sizeof(sigLine),
-                    "%ddBm %s %c",
-                    (int)activeTarget->rssi,
-                    formatDistShort(activeTarget->distM).c_str(),
-                    trend
-                );
+                snprintf(sigLine, sizeof(sigLine), "%ddBm %s %c", (int)activeTarget->rssi, rangeTxt, trend);
             } else {
-                snprintf(
-                    sigLine,
-                    sizeof(sigLine),
-                    "%ddBm  %s",
-                    (int)activeTarget->rssi,
-                    formatDistShort(activeTarget->distM).c_str()
-                );
+                snprintf(sigLine, sizeof(sigLine), "%ddBm %s", (int)activeTarget->rssi, rangeTxt);
             }
             tft.setTextColor(sigCol, COL_PANEL_BG);
             tft.drawString(String(sigLine).substring(0, max(6, cw / LW)), cx, cy, 1);
             cy += LH + 2;
 
-            // Line 3 (full card): Vendor / Auth / Subtype / Triangulated bearing
+            // Line 3 (full card): measured priority + vendor / auth / subtype / fix
             if (!compactCard) {
                 char infoBuf[32];
                 const char *oui = lookupOuiVendor(activeTarget->mac);
@@ -1376,17 +1605,34 @@ static ScopeHudMetrics drawRadarHud(
                         formatDwell(activeTarget->firstSeenMs, millis()).c_str()
                     );
                 }
+                const char *priLbl = radar_metrics::priorityLabel(
+                    static_cast<radar_metrics::Priority>(activeTarget->priority)
+                );
+                tft.setTextColor(priorityColor(activeTarget->priority), COL_PANEL_BG);
+                tft.drawString(priLbl, cx, cy, 1);
+                int priW = (int)strlen(priLbl) * LW + 4;
                 tft.setTextColor(muted, COL_PANEL_BG);
-                tft.drawString(String(infoBuf).substring(0, max(6, cw / LW)), cx, cy, 1);
+                tft.drawString(
+                    String(infoBuf).substring(0, max(4, (cw - priW) / LW)), cx + priW, cy, 1
+                );
                 cy += LH + 3;
             }
 
-            // Sleek signal strength bar
+            // Sleek signal strength bar with a range-rate marker: filled arrow
+            // pointing in when the contact is closing, out when it is opening.
             int barH = compactCard ? 3 : 4;
             if (cy + barH <= y + m.cardH - 2) {
                 tft.fillRect(cx, cy, cw, barH, bg);
                 int fillW = (cw * pct) / 100;
                 if (fillW > 0) tft.fillRect(cx, cy, fillW, barH, sigCol);
+                if (fabsf(activeTarget->closureMps) >= 0.4f) {
+                    const int ay = cy + barH / 2;
+                    if (activeTarget->closureMps > 0.0f) {
+                        tft.fillTriangle(cx + cw - 6, ay - 3, cx + cw - 1, ay, cx + cw - 6, ay + 3, TFT_RED);
+                    } else {
+                        tft.fillTriangle(cx + cw - 6, ay, cx + cw - 1, ay - 3, cx + cw - 1, ay + 3, muted);
+                    }
+                }
             }
         } else if (ctx.hasLocked) {
             tft.fillRect(hudX, y, 2, m.cardH, TFT_RED);
@@ -1401,7 +1647,7 @@ static ScopeHudMetrics drawRadarHud(
         y += m.cardH + 3;
     }
 
-    // 4) Interactive Scrollable Nearby List (UP/DOWN or tap to focus/lock)
+    // 5) Interactive Scrollable Nearby List (UP/DOWN or tap to focus/lock)
     m.listY = y;
     m.rowH = (hudH >= 120) ? (LH + 4) : (LH + 2);
     m.visRows = max(0, (hudY + hudH - y) / m.rowH);
@@ -1428,14 +1674,17 @@ static ScopeHudMetrics drawRadarHud(
         uint16_t col = outOfRange ? muted : categoryColor(t.category, t.flags);
         drawCategoryGlyph(hudX + 5, y + (m.rowH - 1) / 2, t.category, col, t.flags);
 
-        String distStr = formatDistShort(t.distM);
+        // "!" marks a contact currently inside the armed perimeter.
+        String distStr = (t.insidePerimeter ? "!" : "") + formatDistShort(t.distM);
         int nameBudget = max(3, maxChars - (int)distStr.length() - 2);
         String nm = (isLocked ? "*" : "") + targetDisplayName(t);
         if ((int)nm.length() > nameBudget) nm = nm.substring(0, nameBudget);
 
         tft.setTextColor(isLocked ? COL_QIANKUN_GOLD : (isSel ? bright : col), rowBg);
         tft.drawString(nm, hudX + 11, y + 1, 1);
-        tft.setTextColor(outOfRange ? muted : (isSel ? bright : muted), rowBg);
+        tft.setTextColor(
+            t.insidePerimeter ? TFT_RED : (outOfRange ? muted : (isSel ? bright : muted)), rowBg
+        );
         tft.drawRightString(distStr, hudX + hudW - 2, y + 1, 1);
         y += m.rowH;
     }
@@ -1872,6 +2121,8 @@ static AlertViewMetrics drawThreatConsole(
 
     int wifiCnt = 0, bleCnt = 0, openCnt = 0, hiddenCnt = 0;
     int twins = 0, trackers = 0, stalkers = 0, drones = 0, hacks = 0;
+    int critCnt = 0, highCnt = 0, breachCnt = 0;
+    const RadarTarget *leadBreach = nullptr;
     const char *topVendor = nullptr;
     int topVendorCnt = 0;
 
@@ -1885,6 +2136,12 @@ static AlertViewMetrics drawThreatConsole(
             ++bleCnt;
         }
         if (t.flags & RFLAG_EVIL_TWIN) ++twins;
+        if (t.priority >= 3) ++critCnt;
+        else if (t.priority == 2) ++highCnt;
+        if (t.insidePerimeter) {
+            ++breachCnt;
+            if (!leadBreach || t.priority > leadBreach->priority) leadBreach = &t;
+        }
         if (t.flags & RFLAG_TRACKER) ++trackers;
         if (t.flags & RFLAG_STALKER) ++stalkers;
         if (t.flags & RFLAG_DRONE) ++drones;
@@ -1909,7 +2166,17 @@ static AlertViewMetrics drawThreatConsole(
 
     // 1) Clean honest status header
     tft.fillRect(x, curY, w, LH + 6, COL_HEADER_BG);
-    if (alerts.empty()) {
+    if (alerts.empty() && breachCnt > 0 && leadBreach) {
+        char brBuf[20];
+        snprintf(brBuf, sizeof(brBuf), "!%.1fm", leadBreach->distM);
+        int bw = (int)strlen(brBuf) * LW + 10;
+        tft.fillRoundRect(x + 3, curY + 1, bw, LH + 4, 2, TFT_RED);
+        tft.setTextColor(TFT_WHITE, TFT_RED);
+        tft.drawCentreString(brBuf, x + 3 + bw / 2, curY + 3, 1);
+
+        tft.setTextColor(TFT_RED, COL_HEADER_BG);
+        tft.drawRightString(String("IN PERIM ") + String((int)ctx.perimeterM) + "m", x + w - 4, curY + 3, 1);
+    } else if (alerts.empty()) {
         tft.fillRoundRect(x + 3, curY + 1, 64, LH + 4, 2, COL_TAC_GREEN);
         tft.setTextColor(uiTextOnAccentColor(COL_TAC_GREEN), COL_TAC_GREEN);
         tft.drawCentreString("ALL CLEAR", x + 35, curY + 3, 1);
@@ -1972,6 +2239,8 @@ static AlertViewMetrics drawThreatConsole(
             tft.drawCentreString(badge, x + 4 + badgeW / 2, curY + 2, 1);
 
             String rightVal = String(t.rssi) + " " + formatDistShort(t.distM);
+            if (t.closureMps >= 0.4f) rightVal += ">";
+            else if (t.closureMps <= -0.4f) rightVal += "<";
             int rightW = (int)rightVal.length() * LW + 4;
             int nameX = x + badgeW + 8;
             int nameChars = max(4, (w - (nameX - x) - rightW - 4) / LW);
@@ -2031,14 +2300,12 @@ static AlertViewMetrics drawThreatConsole(
 
     if (h >= 110) {
         char l3[48];
-        snprintf(
-            l3,
-            sizeof(l3),
-            "Noise Filter: %s  |  Range: %.0fm",
-            ctx.noiseFilter ? "ON" : "OFF",
-            ctx.rangeMaxM
-        );
-        tft.setTextColor(muted, COL_PANEL_BG);
+        if (ctx.perimeterM > 0.0f) {
+            snprintf(l3, sizeof(l3), "PRI C:%d H:%d  |  Perim %.0fm", critCnt, highCnt, ctx.perimeterM);
+        } else {
+            snprintf(l3, sizeof(l3), "PRI C:%d H:%d  |  Perim OFF", critCnt, highCnt);
+        }
+        tft.setTextColor((critCnt > 0) ? TFT_RED : muted, COL_PANEL_BG);
         tft.drawString(String(l3).substring(0, max(10, (w - 10) / LW)), x + 6, iy, 1);
     }
     curY += cardH + 6;
@@ -2111,7 +2378,8 @@ static void showDeviceInspector(
     drawKV("Name", nameVal);
     drawKV("MAC", formatMac(t.mac), TFT_LIGHTGREY);
 
-    String radioVal = String(t.rssi) + "dBm (pk:" + String(t.peakRssi) + ") ~" + formatDistShort(t.distM);
+    String radioVal = String(t.rssi) + "dBm (pk:" + String(t.peakRssi) + ") ~" +
+                      formatDistShort(t.distM) + "+-" + formatSigmaShort(t.distSigmaM) + "m";
     if (t.type == RadarTargetType::WIFI) {
         radioVal += " C" + String(t.channel) + " " + wifiAuthShort(t.authMode);
     } else {
@@ -2119,7 +2387,15 @@ static void showDeviceInspector(
     }
     drawKV("Signal", radioVal, TFT_GREEN);
 
+    const char *motionLbl =
+        (t.closureMps > 0.4f) ? "closing" : ((t.closureMps < -0.4f) ? "opening" : "steady");
+    char motionBuf[28];
+    snprintf(motionBuf, sizeof(motionBuf), "%+.1f m/s (%s)", t.closureMps, motionLbl);
+    drawKV("Motion", String(motionBuf), (t.closureMps > 0.4f) ? TFT_RED : TFT_CYAN);
+
     String seenVal = String(t.seenCount) + " pkts  " + formatDwell(t.firstSeenMs, millis());
+    seenVal += String("  PRI:") +
+               radar_metrics::priorityLabel(static_cast<radar_metrics::Priority>(t.priority));
     if (t.flags & RFLAG_EVIL_TWIN) seenVal += "  [EVIL-TWIN!]";
     else if (t.flags & RFLAG_DRONE) seenVal += "  [UAV/DRONE!]";
     else if (t.flags & RFLAG_STALKER) seenVal += "  [STALKER!]";
@@ -2208,7 +2484,7 @@ static bool pickTarget(
     return picked;
 }
 
-static void exportRadarCsv(const std::vector<RadarTarget> &list) {
+static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarContext &ctx) {
     FS *fs = nullptr;
     if (setupSdCard()) fs = &SD;
     else if (checkLittleFsSize()) fs = &LittleFS;
@@ -2222,7 +2498,8 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list) {
         displayError("Cannot write file", true);
         return;
     }
-    f.println("ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,rel_x,rel_y,lat,lon");
+    f.println("ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,"
+              "rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss");
     uint32_t now = millis();
     for (const auto &t : list) {
         const char *oui = lookupOuiVendor(t.mac);
@@ -2230,7 +2507,8 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list) {
         double outLon = t.hasGps ? t.lon : 0.0;
         if (!t.hasGps) bruceLocation.estimateTargetGps(t.relX, t.relY, outLat, outLon);
         f.printf(
-            "%lu,%s,%s,%s,%s,\"%s\",%s,%s,%u,%d,%d,%.2f,%u,%lu,0x%02X,%.2f,%.2f,%.6f,%.6f\n",
+            "%lu,%s,%s,%s,%s,\"%s\",%s,%s,%u,%d,%d,%.2f,%u,%lu,0x%02X,%.2f,%.2f,%.6f,%.6f,"
+            "%.2f,%.2f,%u,%u,%s\n",
             (unsigned long)t.lastSeenMs,
             t.type == RadarTargetType::WIFI ? "WIFI" : "BLE",
             categoryName(t.category),
@@ -2249,7 +2527,12 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list) {
             t.relX,
             t.relY,
             outLat,
-            outLon
+            outLon,
+            t.distSigmaM,
+            t.closureMps,
+            (unsigned)t.priority,
+            t.insidePerimeter ? 1 : 0,
+            radar_metrics::propagationLabel(ctx.propagation)
         );
     }
     f.close();
@@ -2350,7 +2633,7 @@ static bool sampleTargetDistance(
         return false;
     }
     outAvgRssi = (int8_t)(rssiSum / rssiCount);
-    outDistM = estimateDistanceM(outAvgRssi, target.refRssi1m);
+    outDistM = radar_metrics::rssiToRangeM((float)outAvgRssi, (float)target.refRssi1m, ctx.propagation);
     return true;
 }
 
@@ -2555,8 +2838,11 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
         ctx.gpsStarted = true;
     }
 
-    RadarMode mode = static_cast<RadarMode>(initialMode);
+    // Perimeter Watch quick-start arms a 10 m ring and scans both radios.
+    const bool perimeterStart = (initialMode == RADAR_INIT_PERIMETER);
+    RadarMode mode = perimeterStart ? RadarMode::BOTH : static_cast<RadarMode>(initialMode);
     RadarView view = static_cast<RadarView>(initialView);
+    if (perimeterStart) ctx.perimeterM = 10.0f;
 
     bool timeSliced = !psramFound();
     bool wifiAvailable = (WiFi.getMode() != WIFI_MODE_NULL);
@@ -2754,6 +3040,9 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
     uint32_t lastFoxSampleMs = 0;
     uint32_t lastLocSyncMs = 0;
     uint32_t lastContactBeepMs = 0;
+    uint32_t lastBreachSeq = ctx.breachSeq;
+    uint32_t alarmBurstUntilMs = 0;
+    uint32_t lastAlarmPipMs = 0;
     size_t prevAlertCount = 0;
     bool exitRadar = false;
     bool openMenuReq = false;
@@ -2806,6 +3095,42 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
         lastSweepEndMs = 0;
         lastHudMs = 0;
         drawSoftkeyBar();
+    };
+
+    // Arm radius cycle: OFF -> 5 m -> 10 m -> 15 m. Re-arming clears the inside
+    // latches so the first contact of a fresh watch always fires the alarm.
+    auto cyclePerimeter = [&]() {
+        if (ctx.perimeterM <= 0.0f) ctx.perimeterM = 5.0f;
+        else if (ctx.perimeterM <= 5.0f) ctx.perimeterM = 10.0f;
+        else if (ctx.perimeterM <= 10.0f) ctx.perimeterM = 15.0f;
+        else ctx.perimeterM = 0.0f;
+        portENTER_CRITICAL(&ctx.mux);
+        for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) ctx.targets[i].insidePerimeter = false;
+        portEXIT_CRITICAL(&ctx.mux);
+        lastHudMs = 0;
+    };
+
+    // Path-loss model cycle. Cached ranges are re-derived at once so the change is
+    // visible on the current sweep instead of after the next one.
+    auto cyclePropagation = [&]() {
+        ctx.propagation = radar_metrics::nextPropagation(ctx.propagation);
+        portENTER_CRITICAL(&ctx.mux);
+        for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) {
+            RadarTarget &t = ctx.targets[i];
+            if (!t.active) continue;
+            t.distM = radar_metrics::rssiToRangeM((float)t.rssi, (float)t.refRssi1m, ctx.propagation);
+            t.distSigmaM = radar_metrics::rangeSigmaM(t.distM, t.rssiSigmaDb, ctx.propagation);
+            t.closureMps = 0.0f;
+            t.priority = (uint8_t)radar_metrics::gradeContact(
+                (t.flags & RFLAG_ANY_ALERT) != 0, t.insidePerimeter, t.distM, t.closureMps
+            );
+            if (!t.hasTriangulated) {
+                t.relX = t.distM * cosf(t.angleRad);
+                t.relY = -t.distM * sinf(t.angleRad);
+            }
+        }
+        portEXIT_CRITICAL(&ctx.mux);
+        lastHudMs = 0;
     };
 
     auto lockFocusedOrPriority = [&]() {
@@ -3065,6 +3390,25 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             }
         }
 
+        // 4b) Perimeter alarm: every new entry fires one short escalating burst so an
+        //     operator on the move hears the breach without a continuous siren.
+        if (ctx.breachSeq != lastBreachSeq) {
+            lastBreachSeq = ctx.breachSeq;
+            alarmBurstUntilMs = now + RADAR_ALARM_BURST_MS;
+            lastHudMs = 0;
+        }
+        if (alarmBurstUntilMs != 0) {
+            if (now < alarmBurstUntilMs) {
+                if (now - lastAlarmPipMs >= RADAR_ALARM_PIP_MS) {
+                    lastAlarmPipMs = now;
+                    const bool highPip = (((alarmBurstUntilMs - now) / RADAR_ALARM_PIP_MS) & 1u) != 0;
+                    radarEmitBeep(highPip ? 2200 : 1500, 80, 2);
+                }
+            } else {
+                alarmBurstUntilMs = 0;
+            }
+        }
+
         // 5) Render active view + alert-only audible notification (no idle sweep spam)
         auto checkAlertBeep = [&](const std::vector<RadarTarget> &list) {
             size_t alerts = 0;
@@ -3255,6 +3599,8 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                     ctx.noiseFilter = !ctx.noiseFilter;
                     lastHudMs = 0;
                     break;
+                case 'p': cyclePerimeter(); break;
+                case 'm': cyclePropagation(); break;
                 case 'g':
                     ctx.geigerAudio = !ctx.geigerAudio;
                     lastHudMs = 0;
@@ -3342,6 +3688,8 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                 ACT_CYCLE_ZOOM,
                 ACT_CYCLE_FILTER,
                 ACT_NOISE_FILTER,
+                ACT_PERIMETER,
+                ACT_PROPAGATION,
                 ACT_LABELS,
                 ACT_LOC_INFO,
                 ACT_SET_GPS_ANCHOR,
@@ -3373,6 +3721,15 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             menuOpts.push_back({modeLabel(mode), [&]() { act = ACT_CYCLE_FILTER; }});
             menuOpts.push_back({ctx.noiseFilter ? "Noise Filter: ON" : "Noise Filter: OFF",
                                 [&]() { act = ACT_NOISE_FILTER; }});
+            char perimMenuBuf[24];
+            if (ctx.perimeterM > 0.0f) {
+                snprintf(perimMenuBuf, sizeof(perimMenuBuf), "Perimeter: %.0fm", ctx.perimeterM);
+            } else {
+                snprintf(perimMenuBuf, sizeof(perimMenuBuf), "Perimeter: OFF");
+            }
+            menuOpts.push_back({String(perimMenuBuf), [&]() { act = ACT_PERIMETER; }});
+            menuOpts.push_back({String("Propagation: ") + radar_metrics::propagationLabel(ctx.propagation),
+                                [&]() { act = ACT_PROPAGATION; }});
             menuOpts.push_back({ctx.showLabels ? "Labels: ON" : "Labels: OFF", [&]() { act = ACT_LABELS; }});
             menuOpts.push_back({bruceConfig.radarBeep ? "Radar Beep: ON" : "Radar Beep: OFF",
                                 [&]() { act = ACT_RADAR_BEEP; }});
@@ -3457,6 +3814,12 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                     ctx.tableScroll = 0;
                     ctx.hasFocused = false;
                     break;
+                case ACT_PERIMETER:
+                    cyclePerimeter();
+                    break;
+                case ACT_PROPAGATION:
+                    cyclePropagation();
+                    break;
                 case ACT_NOISE_FILTER:
                     ctx.noiseFilter = !ctx.noiseFilter;
                     ctx.scopeCursor = 0;
@@ -3483,7 +3846,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                     }
                     break;
                 case ACT_EXPORT_CSV:
-                    exportRadarCsv(visible);
+                    exportRadarCsv(visible, ctx);
                     break;
                 case ACT_RESCAN:
                     portENTER_CRITICAL(&ctx.mux);

@@ -1,6 +1,6 @@
 from pathlib import Path
 import csv
-from SCons.Script import Import
+from SCons.Script import Import, COMMAND_LINE_TARGETS
 
 # Import PlatformIO's SCons environment
 Import("env")
@@ -43,6 +43,50 @@ esptool_py  = str(Path(esptool_pkg) / "esptool")
 python_exe  = senv.get("PYTHONEXE", "python")
 
 chip_arg = mcu if mcu else "esp32"
+
+
+# ---------------------------------------------------------------------------
+# Backfill $ESP32_APP_OFFSET for `-t upload -t nobuild`
+#
+# The pioarduino platform only derives the application offset from the partition
+# table inside load_partitions(), which runs while compiling. A nobuild upload
+# skips that stage, so $ESP32_APP_OFFSET stays unset and esptool receives the
+# firmware filename with no address in front of it:
+#   "Must be pairs of an address and the binary filename to write there."
+# Re-derive the same offset from the environment's own partition CSV; boards
+# whose app row has no explicit offset keep the platform default.
+# ---------------------------------------------------------------------------
+def _partition_app_offset():
+    """Return the explicit offset of the first ota_0/factory app partition."""
+    csv_name = board_config.get("build.partitions") or senv.GetProjectOption(
+        "board_build.partitions", default=""
+    )
+    if not csv_name:
+        return None
+    table = proj_dir / csv_name
+    if not table.exists():
+        return None
+    try:
+        with open(table, newline="") as fp:
+            for row in csv.reader(fp):
+                if not row or row[0].startswith("#"):
+                    continue
+                cols = [column.strip() for column in row]
+                if len(cols) < 5 or cols[2].lower() not in ("ota_0", "factory"):
+                    continue
+                return int(cols[3], 0) if cols[3] else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+if {"upload", "nobuild"} & set(COMMAND_LINE_TARGETS):
+    _platform_offset = senv.get("ESP32_APP_OFFSET")
+    if not _platform_offset or str(_platform_offset) == "None":
+        _derived_offset = _partition_app_offset()
+        if _derived_offset is not None:
+            senv.Replace(ESP32_APP_OFFSET=hex(_derived_offset))
+
 
 def _merge_bins_callback(target, source, env):
     """
