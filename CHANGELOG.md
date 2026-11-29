@@ -8,6 +8,16 @@ This project preserves the full upstream Git history of [Bruce Firmware](https:/
 ## [Unreleased]
 
 ### Added
+- **Tactical Radar: measured ranging, closure tracking and perimeter alarm**
+  (`src/modules/others/radar.cc`, new `src/modules/others/radar_metrics.h`): RSSI is now inverted
+  through a selectable log-distance model (Open 2.0 / Suburban 2.6 / Urban 3.2) and every range
+  readout carries its propagated ±1σ uncertainty (`12.4m~3`); consecutive measurements yield a
+  smoothed closing rate that drives a signal-bar arrow and a `CRIT` grade when a contact walks at
+  the operator; an armable 5/10/15 m perimeter fires one two-tone burst and logs a `PERIM:` event
+  per entry. The scope renders true-scale range rings, a 30° azimuth bezel, sweep-paint brightness
+  and per-contact phosphor range trails. `Export CSV` gains `sigma_m`, `closure_mps`, `priority`,
+  `in_perimeter` and `path_loss` columns without changing the first 19. Covered by the host-native
+  suite `test/cpp/test_radar_metrics.cc` ([measurement model](docs/RADAR_TACTICAL.md)).
 - **Logcat-style real-time system logger**: `/NezhaLogs/nezha.log` is appended
   and flushed on every line (no RAM history), with `V/D/I/W/E/F` levels, tags,
   task names, wall-clock/uptime timestamps, 512 KiB rotation, boot/reset-reason

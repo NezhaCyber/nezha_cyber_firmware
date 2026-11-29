@@ -33,7 +33,7 @@
 | **Diagnostics** | Logcat-style real-time system log on SD (`/NezhaLogs/nezha.log`), on-device live viewer, serial CLI (`log tail/level/info/clear`), WebUI `/logs` + auto-refresh viewer, reset-reason/crash detection |
 | **Wi-Fi** | STA/AP, Raw Sniffer, Channel Analyzer, 2.4 GHz Thermal Waterfall, Jam Detect, Probe Monitor, LAN Port/Banner Audit, IDS Watchdog, Evil Portal, Responder, ARP Scan, WireGuard, SSH/Telnet, SOCKS4 |
 | **BLE** | Scrollable BLE Spam suite, BLE Scanner, GATT Inspector & Notify Viewer, BLE File Transfer, BadBLE & BLE Keyboard |
-| **Radar** | Live Wi-Fi & BLE spatial radar with threat flags, persistent GPS/RF location state, and toggleable Sonar Beep |
+| **Radar** | True-scale Wi-Fi & BLE PPI radar with ±1σ range readouts, closure tracking, priority grading, armed 5/10/15 m perimeter alarm, triangulated bearing fixes, threat flags, persistent GPS/RF location state and sonar beep ([measurement model](docs/RADAR_TACTICAL.md)) |
 | **Sub-GHz & IR** | CC1101 / RF433 Frequency Analyzer, Spectrum, Waterfall, Record/Replay, ProtoPirate, Universal IR Remote, TV-B-Gone, Custom IR |
 | **RFID / Radio** | PN532, PN532Killer, Chameleon, Amiibolink, LoRa, FM Radio, NRF24 2.4G Spectrum |
 | **Hardware & Daily Tools** | GPIO Pin Controller & ADC Voltage Monitor, Pocket GPIO Oscilloscope, UART / I2C / SPI / JTAG / Continuity Multimeter, TOTP 2FA, PWM Signal Gen, Morse TX, Offline Crypto Lab (`SHA-256`/`SHA-1`/`MD5`/`Base64`), TRNG PassGen, Nezha Synth, QR Codes, BadUSB/HID, JS Interpreter, Nezha Pet |
