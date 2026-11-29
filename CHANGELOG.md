@@ -46,6 +46,12 @@ This project preserves the full upstream Git history of [Bruce Firmware](https:/
 - Unified industrial dark-obsidian hardware UI across menus, BLE Spam, keyboard, settings, WebUI, and dialogs.
 
 ### Fixed
+- **`-t upload -t nobuild` flashing**: the pioarduino platform only derives
+  `$ESP32_APP_OFFSET` while compiling, so a nobuild upload passed esptool a
+  filename with no flash address (`Must be pairs of an address and the binary
+  filename to write there`). `scripts/build/build.py` now backfills the app
+  offset from the environment's own partition table when `upload`/`nobuild`
+  targets run, so `make install` and `make upload` flash again.
 - **Wi-Fi deauther correctness and crash fixes**: unchecked `sscanf` MAC parsing
   could inject uninitialised stack bytes; scan databases were deleted while menu
   callbacks still dereferenced `WiFi.BSSID(i)` (null dereference after the first
