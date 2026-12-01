@@ -49,7 +49,7 @@ jobs:
 
       # b) OSV-Scanner: recursive scan for vulnerable or malicious dependencies
       - name: OSV-Scanner (recursive, no API key)
-        uses: google/osv-scanner-action/osv-scanner-action@v1.9.2
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
             --recursive
@@ -58,7 +58,7 @@ jobs:
 
       # c) Gitleaks: leaked secrets/credentials in diff/history
       - name: Gitleaks (secret scan, no API key)
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
