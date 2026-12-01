@@ -25,6 +25,22 @@
 
 ---
 
+## Demo
+
+<p align="center">
+  <img src="./media/pictures/nezha_cyber_demo.gif" width="320" alt="Nezha Cyber running on a LilyGO T-Deck: 哪吒魔童 boot splash, launcher menu, then live Wi-Fi/BLE radar" />
+</p>
+
+<p align="center">
+  <sub><strong>LilyGO T-Deck</strong> · 哪吒魔童 boot splash → launcher → live radar</sub>
+</p>
+
+<p align="center">
+  <sub>Silent GIF preview — <a href="https://www.kuaishou.com/short-video/3x9wf8wmmjckyza">watch the full 43-second video with sound on Kuaishou</a></sub>
+</p>
+
+---
+
 ## Features
 
 | Category | Modules |

@@ -25,6 +25,22 @@
 
 ---
 
+## 演示
+
+<p align="center">
+  <img src="./media/pictures/nezha_cyber_demo.gif" width="320" alt="哪吒网络安全在 LilyGO T-Deck 上运行：哪吒魔童开机画面、启动器菜单与实时 Wi-Fi/BLE 雷达" />
+</p>
+
+<p align="center">
+  <sub><strong>LilyGO T-Deck</strong> · 哪吒魔童开机画面 → 启动器 → 实时雷达</sub>
+</p>
+
+<p align="center">
+  <sub>GIF 为无声预览 — <a href="https://www.kuaishou.com/short-video/3x9wf8wmmjckyza">点击观看快手完整 43 秒有声视频</a></sub>
+</p>
+
+---
+
 ## 功能概览
 
 | 分类 | 模块 |
