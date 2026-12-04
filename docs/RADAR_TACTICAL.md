@@ -38,6 +38,17 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
 - The model is clamped to 0.25 m … 250 m, so a malformed or saturated RSSI can never produce an
   infinite range, a NaN, or a blip outside the dish.
 
+### One-point calibration
+
+The default reference RSSI (`-45 dBm` Wi-Fi, `-59 dBm` BLE) is only a guess for a
+generic device. **Radar menu → Calibrate @1m** fixes it: pick an emitter, hold the
+device exactly one metre away, press `SEL` and the sampled RSSI becomes the
+reference. An emitter that advertises its own reference (BLE TX power, iBeacon
+calibration) always keeps it; the operator calibration replaces the guessed
+default for everything else. The result is stored in `/radar_cal.json` (SD first,
+LittleFS fallback) and re-applied to every cached contact immediately, so the
+ranges and their ±1σ windows tighten without waiting for the next sweep.
+
 ### Range uncertainty
 
 ```
