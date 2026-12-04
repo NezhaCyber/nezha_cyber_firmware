@@ -8,11 +8,11 @@ This project preserves the full upstream Git history of [Bruce Firmware](https:/
 ## [Unreleased]
 
 ### Added
-- **雷达 CSI 存在检测窗口**：`modules/wifi/csi_radar.{h,cc}` 新增非阻塞的
-  `csi_presence_begin/poll/end` 接口，战术雷达菜单新增 `CSI Presence 8s`：锁定 AP 后
-  在 8 秒窗口内运行 CSI 运动检测（不支持 CSI 的芯片退化为 RSSI 方差），显示状态与
-  0–100 运动分，结果写入事件日志（`CSI MOTION|PRESENCE`）并在 HUD 保留 15 秒圆点。
-  窗口期间战术扫描暂停，结束后自动恢复。
+- **雷达跨会话尾随记忆**：新增 `src/modules/others/radar_follow.h` 与
+  `/radar_followers.json`，按“射频+MAC 加盐哈希”记录每个身份到访过的约 110 米地点单元
+  （最多 32 个身份、保留 7 天）。同一身份在 ≥2 个地点出现（有真实时钟时还要求间隔
+  ≥10 分钟）即标记 `FOLL` / `FOLLOW:` 事件，进入告警列表并写入 CSV 的
+  `follow_places,follow_sightings`。纯判定逻辑由 `test/cpp/test_radar_follow.cc` 覆盖。
 - **Tactical Radar: measured ranging, closure tracking and perimeter alarm**
   (`src/modules/others/radar.cc`, new `src/modules/others/radar_metrics.h`): RSSI is now inverted
   through a selectable log-distance model (Open 2.0 / Suburban 2.6 / Urban 3.2) and every range
