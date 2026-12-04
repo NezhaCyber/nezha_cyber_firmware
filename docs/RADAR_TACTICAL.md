@@ -38,6 +38,25 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
 - The model is clamped to 0.25 m … 250 m, so a malformed or saturated RSSI can never produce an
   infinite range, a NaN, or a blip outside the dish.
 
+### Cross-session follower memory
+
+A tracker that follows the operator between places is invisible to any single
+session. The radar therefore keeps a small persisted record per identity
+(`/radar_followers.json`, SD first, LittleFS fallback): a salted hash of radio +
+MAC, a label, two coarse **~110 m place cells**, first/last sighting and a
+sighting count. Requirements for the `FOLL` flag:
+
+- a position for the radar itself (live GPS or a saved anchor) at both sightings,
+- the identity seen in **two distinct place cells**,
+- and, when a wall clock is available, at least ten minutes between the two
+  sightings (in-room jitter never leaves one cell, and a single visit is not
+  "following").
+
+Records expire after a week and are capped at 32 identities, so the file stays
+tiny. The flag raises the contact to the alert list, shows `FOLL`, logs
+`FOLLOW: <label> <places>p` and appends `follow_places,follow_sightings` to the
+CSV. The MAC is never stored in clear: only the hash and a short label.
+
 ### Range uncertainty
 
 ```
