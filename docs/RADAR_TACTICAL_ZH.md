@@ -38,6 +38,22 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
 - 模型被限制在 0.25 m … 250 m，因此异常或饱和的 RSSI 不会产生无限距离、NaN，
   也不会把光点绘制到圆盘之外。
 
+### Remote ID 无人机
+
+符合 **ASTM F3411 Remote ID** 的无人机通过 BLE 服务数据（UUID `0xFFFA`）广播自身身份、
+位置，通常还包括操作者位置。雷达解码这些帧（`src/modules/others/radar_remoteid.h`）并：
+
+- 以无人机告警等级上报，并显示 20 字符 UAS ID；
+- 当雷达自身有位置（实时 GPS 或已保存锚点）时，按 **真实** 相对位置绘制（而不是槽位方位），
+  距离改用上报的 WGS84 坐标计算（±5 m，GPS 级），并由连续定位差值推导逼近速率；
+- 在设备详情中显示 UAS 类型、气压/地理高度、航向与速度，记录
+  `UAV-RID <id> <alt>m` 事件，并在 CSV 中追加
+  `rid,rid_alt_m,rid_heading_deg,rid_speed_mps,rid_uas_id,rid_op_lat,rid_op_lon`。
+
+所有帧在使用前都会校验：`(0,0)`、越界坐标、未知协议版本与截断载荷都会被丢弃；
+服务数据可以包含多条拼接的 25 字节消息。Wi-Fi NAN/Beacon 使用的消息包不在此解码范围内
+（BLE 传统广播逐条发送单条消息）。
+
 ### 距离误差
 
 ```

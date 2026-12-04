@@ -8,6 +8,11 @@ This project preserves the full upstream Git history of [Bruce Firmware](https:/
 ## [Unreleased]
 
 ### Added
+- **雷达解码 ASTM F3411 Remote ID**：新增 `src/modules/others/radar_remoteid.h`，
+  从 BLE 服务数据（UUID 0xFFFA）解析无人机身份、WGS84 位置、高度/航向/速度与操作者位置。
+  自身有 GPS/锚点时按真实相对位置绘制并改用几何距离（±5 m），详情页显示 UAS ID 与飞控参数，
+  事件与 CSV 新增 RID 字段；零坐标、越界、未知版本与截断帧全部丢弃。解码器由
+  `test/cpp/test_radar_remoteid.cc`（7 项）覆盖。
 - **Tactical Radar: measured ranging, closure tracking and perimeter alarm**
   (`src/modules/others/radar.cc`, new `src/modules/others/radar_metrics.h`): RSSI is now inverted
   through a selectable log-distance model (Open 2.0 / Suburban 2.6 / Urban 3.2) and every range
