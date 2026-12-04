@@ -38,6 +38,19 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
 - 模型被限制在 0.25 m … 250 m，因此异常或饱和的 RSSI 不会产生无限距离、NaN，
   也不会把光点绘制到圆盘之外。
 
+### CSI 存在检测窗口
+
+RSSI 扫描只能看到会发射信号的设备；墙后的人不带射频就无法被发现。固件本身已包含
+Wi-Fi **CSI** 运动/存在检测引擎（`src/modules/wifi/csi_radar.cc`），战术雷达现在以
+限时窗口借用它：**雷达菜单 → CSI Presence 8s** 会锁定所选 AP 的信道，启动 CSI 接收
+（在不支持 `CONFIG_ESP_WIFI_CSI_ENABLED` 的芯片上退化为 RSSI 方差），实时显示
+`CALIB / STILL / PRESENCE / MOTION!` 状态与 0–100 运动评分，8 秒或按 `ESC` 自动结束。
+
+窗口打开期间战术扫描暂停——同一射频无法同时处于 CSI 混杂模式又进行 BLE/Wi-Fi 跳频扫描。
+结果会记录为 `CSI MOTION|PRESENCE <rssi>dBm`，鸣叫一次，并在 HUD 标题旁保留 15 秒的
+彩色圆点。该功能只检测**运动与存在**，不提供身份或距离：它是面向无射频人员检测的
+补充传感器，而不是 RSSI 测距模型的替代品。
+
 ### 距离误差
 
 ```

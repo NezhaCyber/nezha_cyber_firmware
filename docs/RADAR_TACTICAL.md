@@ -38,6 +38,24 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
 - The model is clamped to 0.25 m … 250 m, so a malformed or saturated RSSI can never produce an
   infinite range, a NaN, or a blip outside the dish.
 
+### CSI presence window
+
+RSSI scanning can only see devices that transmit; a person behind a wall is
+invisible unless they carry a radio. The firmware already ships a Wi-Fi **CSI**
+motion/presence engine (`src/modules/wifi/csi_radar.cc`), and the tactical radar
+now borrows it for a bounded window: **Radar menu → CSI Presence 8s** locks a
+chosen AP's channel, starts the CSI receiver (or the RSSI-variance fallback on
+SoCs without `CONFIG_ESP_WIFI_CSI_ENABLED`), shows the live `CALIB / STILL /
+PRESENCE / MOTION!` state with a 0–100 motion score, and stops automatically
+after eight seconds or on `ESC`.
+
+While the window is open the tactical sweep is paused — one radio cannot be in
+promiscuous CSI mode and hopping BLE/Wi-Fi sweeps at the same time. The verdict
+is logged as `CSI MOTION|PRESENCE <rssi>dBm`, announced with one chirp, and kept
+as a coloured dot next to the HUD header for 15 seconds. This detects *movement
+and presence*, not identity or distance: it is explicitly a complementary
+sensor for radio-silent humans, not a replacement for the RSSI ranging model.
+
 ### Range uncertainty
 
 ```
