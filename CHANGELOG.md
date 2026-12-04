@@ -8,10 +8,11 @@ This project preserves the full upstream Git history of [Bruce Firmware](https:/
 ## [Unreleased]
 
 ### Added
-- **雷达单点测距标定**：`Calibrate @1m` 向导采样 1 米处 RSSI 并写入
-  `/radar_cal.json`（优先 SD，回退 LittleFS），替换 Wi-Fi/BLE 的猜测参考值；目标自定义
-  参考值（TX power / iBeacon）优先。标定后立即重算所有缓存目标的距离与 ±1σ 误差窗。
-  纯逻辑 `resolveRefRssiDb()` 由 `test/cpp/test_radar_metrics.cc` 覆盖。
+- **雷达跨会话尾随记忆**：新增 `src/modules/others/radar_follow.h` 与
+  `/radar_followers.json`，按“射频+MAC 加盐哈希”记录每个身份到访过的约 110 米地点单元
+  （最多 32 个身份、保留 7 天）。同一身份在 ≥2 个地点出现（有真实时钟时还要求间隔
+  ≥10 分钟）即标记 `FOLL` / `FOLLOW:` 事件，进入告警列表并写入 CSV 的
+  `follow_places,follow_sightings`。纯判定逻辑由 `test/cpp/test_radar_follow.cc` 覆盖。
 - **Tactical Radar: measured ranging, closure tracking and perimeter alarm**
   (`src/modules/others/radar.cc`, new `src/modules/others/radar_metrics.h`): RSSI is now inverted
   through a selectable log-distance model (Open 2.0 / Suburban 2.6 / Urban 3.2) and every range
