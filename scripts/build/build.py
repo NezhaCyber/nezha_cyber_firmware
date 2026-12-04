@@ -1,5 +1,6 @@
 from pathlib import Path
 import csv
+import os
 from SCons.Script import Import, COMMAND_LINE_TARGETS
 
 # Import PlatformIO's SCons environment
@@ -145,6 +146,39 @@ def _merge_bins_callback(target, source, env):
         if fw_size > ota_size:
             print("[merge_bin] Error: firmware.bin exceeds OTA partition size")
             env.Exit(1)
+
+        # ---- Flash budget guard (4MB compact tier runs close to the ceiling) ----
+        # A build that only just fits silently steals headroom from the next
+        # feature, so warn while it is still cheap: NEZHA_FLASH_WARN_PCT tunes the
+        # threshold, NEZHA_FLASH_FAIL_PCT (default 100) makes it fatal when desired.
+        try:
+            warn_pct = float(os.environ.get("NEZHA_FLASH_WARN_PCT", "97.5"))
+            fail_pct = float(os.environ.get("NEZHA_FLASH_FAIL_PCT", "100.0"))
+        except ValueError:
+            warn_pct, fail_pct = 97.5, 100.0
+        budget_line = (
+            f"{pioenv}: {percent:.1f}% of OTA partition 0x{ota_size:X} "
+            f"({ota_size - fw_size:,} B free)"
+        )
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            try:
+                with open(summary_path, "a", encoding="utf-8") as summary:
+                    summary.write(f"- `{budget_line}`\n")
+            except OSError:
+                pass
+        if percent >= fail_pct:
+            print(
+                f"::error title=Flash budget::[flash budget] {budget_line} - at or above the "
+                f"{fail_pct:.1f}% limit (NEZHA_FLASH_FAIL_PCT)"
+            )
+            env.Exit(1)
+        elif percent >= warn_pct:
+            print(
+                f"::warning title=Flash budget::[flash budget] {budget_line} - at or above the "
+                f"{warn_pct:.1f}% warning line; reclaim flash or enlarge the partition before "
+                f"adding more."
+            )
 
     cmd = " ".join([
         q(python_exe), "-m", "platformio", "pkg", "exec", "-p", q("tool-esptoolpy"), "--", "esptool.py",

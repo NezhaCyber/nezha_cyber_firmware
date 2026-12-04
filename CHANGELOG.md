@@ -8,6 +8,11 @@ This project preserves the full upstream Git history of [Bruce Firmware](https:/
 ## [Unreleased]
 
 ### Added
+- **构建期 Flash 预算告警**：`scripts/build/build.py` 在 `NEZHA` 用量行之后检查 OTA
+  占用率，默认 97.5% 触发 GitHub Actions `::warning::`（本地构建同样可见），阈值可用
+  `NEZHA_FLASH_WARN_PCT` 调整，`NEZHA_FLASH_FAIL_PCT`（默认 100）可让超标直接失败；
+  存在 `GITHUB_STEP_SUMMARY` 时还会把每个目标的用量写入 CI 汇总。紧凑 4MB 目标
+  （m5stack-cplus1_1 实测 98.0%，仅剩 81,536 B）不再能悄悄吃掉最后的余量。
 - **Tactical Radar: measured ranging, closure tracking and perimeter alarm**
   (`src/modules/others/radar.cc`, new `src/modules/others/radar_metrics.h`): RSSI is now inverted
   through a selectable log-distance model (Open 2.0 / Suburban 2.6 / Urban 3.2) and every range
