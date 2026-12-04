@@ -58,6 +58,21 @@ inline float clampf(float value, float lo, float hi) {
     return value;
 }
 
+// One-metre reference RSSI used by the ranging model. An emitter that advertises
+// its own reference (BLE TX power, iBeacon calibration) always wins, otherwise the
+// operator's one-point calibration, otherwise the per-radio default below.
+constexpr int8_t kNoRefRssiDb = 0;
+constexpr int8_t kDefaultWifiRefRssiDb = -45;
+constexpr int8_t kDefaultBleRefRssiDb = -59;
+
+inline bool isValidRefRssiDb(int value) { return value <= -25 && value >= -95; }
+
+inline int8_t resolveRefRssiDb(int advertisedRefDb, int calibratedRefDb, int8_t fallbackRefDb) {
+    if (isValidRefRssiDb(advertisedRefDb)) return static_cast<int8_t>(advertisedRefDb);
+    if (isValidRefRssiDb(calibratedRefDb)) return static_cast<int8_t>(calibratedRefDb);
+    return fallbackRefDb;
+}
+
 // Path loss exponent n: open field 2.0, light indoor clutter 2.6, obstructed 3.2.
 inline float pathLossExponent(Propagation model) {
     switch (model) {

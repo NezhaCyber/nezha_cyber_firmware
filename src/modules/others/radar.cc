@@ -1,6 +1,8 @@
 #if !defined(LITE_VERSION)
 #include "radar.h"
+#include "radar_follow.h"
 #include "radar_metrics.h"
+#include "radar_remoteid.h"
 
 #include "core/display.h"
 #if __has_include("core/i18n.h")
@@ -38,6 +40,7 @@ static inline bool radioSafeBleInit(const std::string &name, bool = true) {
 #include "core/wifi/wifi_common.h"
 #include "modules/ble/ble_common.h"
 #include "modules/others/audio.h"
+#include "modules/wifi/csi_radar.h"
 #include <NimBLEDevice.h>
 #include <TinyGPS++.h>
 #include <WiFi.h>
@@ -45,6 +48,7 @@ static inline bool radioSafeBleInit(const std::string &name, bool = true) {
 #include <cmath>
 #include <esp_wifi.h>
 #include <globals.h>
+#include <time.h>
 #include <vector>
 
 namespace {
@@ -102,6 +106,7 @@ constexpr uint8_t RFLAG_HACK_DEV = 0x04;  // Flipper Zero / Pwnagotchi / Hak5 / 
 constexpr uint8_t RFLAG_WEAK_SEC = 0x08;  // Open / WEP Wi-Fi
 constexpr uint8_t RFLAG_DRONE = 0x10;     // DJI / Autel / Parrot UAV drone OUI or SSID
 constexpr uint8_t RFLAG_STALKER = 0x20;   // Persistent close-range follower (<12m for >45s)
+constexpr uint8_t RFLAG_FOLLOW = 0x40;    // Same identity returned to a second place (cross-session)
 
 enum class RadarMode : uint8_t { BOTH = 0, WIFI_ONLY = 1, BLE_ONLY = 2, ALERTS_ONLY = 3, OPEN_WIFI = 4 };
 enum class RadarView : uint8_t { SCOPE = 0, TABLE = 1, FOX_SPEC = 2, THREAT = 3 };
@@ -196,6 +201,9 @@ struct RadarTarget {
     uint32_t distUpdatedMs = 0;
     uint8_t priority = 0;
     bool insidePerimeter = false;
+    // Cross-session memory: how many coarse places this identity was seen in.
+    uint8_t followPlaces = 0;
+    uint16_t followSightings = 0;
     // Phosphor trail: RADAR_TRAIL_LEN coarse (angle, range) points, 8 bytes each.
     uint8_t trailLen = 0;
     uint8_t trailAngle[RADAR_TRAIL_LEN] = {0};
@@ -232,6 +240,8 @@ struct RadarContext {
     radar_metrics::Propagation propagation = radar_metrics::Propagation::SUBURBAN;
     float perimeterM = 0.0f;  // Armed alert radius (0 = disarmed, 5/10/15 m cycled)
     uint32_t breachSeq = 0;   // Incremented on every new perimeter entry -> alarm burst
+    // Cross-session follower memory is only maintained by the full radar loop.
+    bool followMemory = false;
     uint32_t startMs = 0;
     int scopeCursor = 0;
     int scopeScroll = 0;
@@ -344,8 +354,8 @@ static float vectorToBearingDeg(float dx, float dy) {
     return deg;
 }
 
-constexpr uint8_t RFLAG_ANY_ALERT =
-    RFLAG_TRACKER | RFLAG_EVIL_TWIN | RFLAG_HACK_DEV | RFLAG_DRONE | RFLAG_STALKER;
+constexpr uint8_t RFLAG_ANY_ALERT = RFLAG_TRACKER | RFLAG_EVIL_TWIN | RFLAG_HACK_DEV | RFLAG_DRONE |
+                                    RFLAG_STALKER | RFLAG_FOLLOW;
 
 static bool isWeakUnnamedBle(const RadarTarget &t) {
     return t.type == RadarTargetType::BLE && t.category == RadarCategory::BLE_GENERIC &&
@@ -358,7 +368,7 @@ static bool isSameTarget(const RadarTarget &t, RadarTargetType type, const uint8
 }
 
 static uint16_t categoryColor(RadarCategory cat, uint8_t flags = 0) {
-    if (flags & (RFLAG_EVIL_TWIN | RFLAG_TRACKER | RFLAG_STALKER)) return TFT_RED;
+    if (flags & (RFLAG_EVIL_TWIN | RFLAG_TRACKER | RFLAG_STALKER | RFLAG_FOLLOW)) return TFT_RED;
     if (flags & (RFLAG_DRONE | RFLAG_HACK_DEV)) return TFT_ORANGE;
     switch (cat) {
         case RadarCategory::WIFI_OPEN: return COL_TAC_GREEN;
@@ -386,6 +396,7 @@ static const char *alertBadgeShort(uint8_t flags) {
     if (flags & RFLAG_DRONE) return "UAV";
     if (flags & RFLAG_HACK_DEV) return "TOOL";
     if (flags & RFLAG_STALKER) return "STLK";
+    if (flags & RFLAG_FOLLOW) return "FOLL";
     if (flags & RFLAG_TRACKER) return "TRK";
     return nullptr;
 }
@@ -395,6 +406,7 @@ static const char *alertReasonText(uint8_t flags) {
     if (flags & RFLAG_DRONE) return "Drone / UAV beacon detected";
     if (flags & RFLAG_HACK_DEV) return "RF pentest tool nearby";
     if (flags & RFLAG_STALKER) return "Close BLE device >45s";
+    if (flags & RFLAG_FOLLOW) return "Seen at 2+ places: possible follower";
     if (flags & RFLAG_TRACKER) return "Tracker / AirTag beacon nearby";
     if (flags & RFLAG_WEAK_SEC) return "Open or WEP wireless network";
     return "";
@@ -455,6 +467,7 @@ static String targetShortTag(const RadarTarget &t) {
     if (t.flags & RFLAG_EVIL_TWIN) return "TWIN";
     if (t.flags & RFLAG_DRONE) return "DRN";
     if (t.flags & RFLAG_STALKER) return "STLK";
+    if (t.flags & RFLAG_FOLLOW) return "FOLL";
     if (t.flags & RFLAG_HACK_DEV) return "HACK";
     if (t.type == RadarTargetType::WIFI) {
         char buf[10];
@@ -504,12 +517,15 @@ static void drawCategoryGlyph(int x, int y, RadarCategory cat, uint16_t col, uin
 
 static void classifyBleDevice(
     const NimBLEAdvertisedDevice *dev, const uint8_t mac[6], const std::string &nm, RadarCategory &cat,
-    uint8_t &flags, char *subtypeBuf, size_t subtypeSz, int8_t &ref1m
+    uint8_t &flags, char *subtypeBuf, size_t subtypeSz, int8_t &ref1m,
+    radar_remoteid::Info &ridOut
 ) {
     cat = RadarCategory::BLE_GENERIC;
     flags = 0;
     subtypeBuf[0] = '\0';
-    ref1m = -59;
+    // Leave the reference unset; the caller resolves operator calibration or the
+    // per-radio default only after every advertisement field has been inspected.
+    ref1m = radar_metrics::kNoRefRssiDb;
 
     if (dev->haveTXPower()) {
         int8_t tx = dev->getTXPower();
@@ -665,6 +681,21 @@ static void classifyBleDevice(
     uint8_t sdCnt = dev->getServiceDataCount();
     for (uint8_t i = 0; i < sdCnt && i < 4; ++i) checkUuid(dev->getServiceDataUUID(i));
 
+    // ASTM F3411 Remote ID is carried in BLE service data under the 16-bit
+    // UUID 0xFFFA. A decodable frame means the emitter is an identified UAV.
+    if (dev->haveServiceData()) {
+        const std::string ridServiceData = dev->getServiceData(NimBLEUUID((uint16_t)0xFFFA));
+        if (!ridServiceData.empty()) {
+            radar_remoteid::decodeServiceData(
+                reinterpret_cast<const uint8_t *>(ridServiceData.data()), ridServiceData.size(), ridOut
+            );
+            if (ridOut.valid) {
+                flags |= RFLAG_DRONE;
+                if (!subtypeBuf[0]) strncpy(subtypeBuf, "RID", subtypeSz - 1);
+            }
+        }
+    }
+
     if (cat == RadarCategory::BLE_GENERIC && dev->haveAppearance()) {
         uint16_t group = dev->getAppearance() >> 6;
         if (group == 15) {
@@ -682,9 +713,196 @@ static void classifyBleDevice(
     subtypeBuf[subtypeSz - 1] = '\0';
 }
 
+/*
+ * Cross-session follower memory.
+ *
+ * Every contact is stored as a small record keyed by a salted identity hash, so a
+ * device that reappears days later is recognised without keeping its MAC in a
+ * searchable form. Only two coarse ~110 m place cells are kept per identity: a
+ * third place adds nothing to the verdict. Records expire after a week.
+ */
+constexpr size_t RADAR_FOLLOW_MAX = 32;
+constexpr uint32_t RADAR_FOLLOW_RETENTION_S = 7u * 24u * 3600u;
+constexpr const char *RADAR_FOLLOW_PATH = "/radar_followers.json";
+
+struct FollowRecord {
+    uint32_t hash = 0;
+    uint32_t firstEpoch = 0;
+    uint32_t lastEpoch = 0;
+    uint32_t cellA = 0;
+    uint32_t cellB = 0;
+    uint16_t sightings = 0;
+    uint8_t type = 0;
+    uint8_t places = 0;
+    char label[10] = {0};
+};
+
+static FollowRecord s_follow[RADAR_FOLLOW_MAX];
+static size_t s_followCount = 0;
+static bool s_followDirty = false;
+static uint32_t s_followLastFlushMs = 0;
+
+static uint32_t radarWallClockEpoch() {
+#if defined(HAS_RTC)
+    struct tm rtcNow = _rtc.getTimeStruct();
+    const time_t epoch = mktime(&rtcNow);
+    return (epoch > 1600000000) ? (uint32_t)epoch : 0;
+#else
+    const time_t now = time(nullptr);
+    return (now > 1600000000) ? (uint32_t)now : 0;
+#endif
+}
+
+static FS *radarStateFs() {
+    if (setupSdCard()) return &SD;
+    if (checkLittleFsSize()) return &LittleFS;
+    return nullptr;
+}
+
+static bool currentOwnPosition(const RadarContext &ctx, double &lat, double &lon) {
+    if (ctx.gpsFix) {
+        lat = ctx.gpsLat;
+        lon = ctx.gpsLon;
+        return true;
+    }
+    if (bruceLocation.hasLocation()) {
+        lat = bruceLocation.lat();
+        lon = bruceLocation.lon();
+        return true;
+    }
+    return false;
+}
+
+static void loadFollowMemory() {
+    s_followCount = 0;
+    s_followDirty = false;
+    FS *fs = radarStateFs();
+    if (!fs) return;
+    File f = fs->open(RADAR_FOLLOW_PATH, FILE_READ);
+    if (!f) return;
+    JsonDocument doc;
+    const DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err) return;
+    const uint32_t now = radarWallClockEpoch();
+    for (JsonObject entry : doc["records"].as<JsonArray>()) {
+        if (s_followCount >= RADAR_FOLLOW_MAX) break;
+        FollowRecord rec = FollowRecord{};
+        rec.hash = entry["h"] | 0u;
+        if (rec.hash == 0) continue;
+        rec.type = (uint8_t)(entry["t"] | 0);
+        rec.sightings = (uint16_t)(entry["n"] | 0);
+        rec.places = (uint8_t)(entry["p"] | 0);
+        rec.firstEpoch = entry["f"] | 0u;
+        rec.lastEpoch = entry["l"] | 0u;
+        rec.cellA = entry["a"] | 0u;
+        rec.cellB = entry["b"] | 0u;
+        const char *label = entry["lbl"] | "";
+        strncpy(rec.label, label, sizeof(rec.label) - 1);
+        if (now > 0 && rec.lastEpoch > 0 && now > rec.lastEpoch &&
+            (now - rec.lastEpoch) > RADAR_FOLLOW_RETENTION_S) {
+            continue;
+        }
+        s_follow[s_followCount++] = rec;
+    }
+}
+
+static bool saveFollowMemory() {
+    if (!s_followDirty) return true;
+    FS *fs = radarStateFs();
+    if (!fs) return false;
+    File f = fs->open(RADAR_FOLLOW_PATH, FILE_WRITE);
+    if (!f) return false;
+    JsonDocument doc;
+    doc["v"] = 1;
+    JsonArray records = doc["records"].to<JsonArray>();
+    for (size_t i = 0; i < s_followCount; ++i) {
+        const FollowRecord &rec = s_follow[i];
+        JsonObject entry = records.add<JsonObject>();
+        entry["h"] = rec.hash;
+        entry["t"] = rec.type;
+        entry["n"] = rec.sightings;
+        entry["p"] = rec.places;
+        entry["f"] = rec.firstEpoch;
+        entry["l"] = rec.lastEpoch;
+        entry["a"] = rec.cellA;
+        entry["b"] = rec.cellB;
+        if (rec.label[0]) entry["lbl"] = rec.label;
+    }
+    const size_t written = serializeJson(doc, f);
+    f.close();
+    if (written == 0) return false;
+    s_followDirty = false;
+    return true;
+}
+
+// Called from the main loop only: filesystem work stays outside the radio lock.
+static void flushFollowMemoryIfDue(uint32_t nowMs) {
+    if (!s_followDirty) return;
+    if (s_followLastFlushMs != 0 && (nowMs - s_followLastFlushMs) < 15000) return;
+    s_followLastFlushMs = nowMs;
+    saveFollowMemory();
+}
+
+/*
+ * Note one sighting for an identity. Must be called with the radar lock held so a
+ * BLE callback task and the main task cannot update the same record concurrently.
+ * Returns true when the identity now qualifies as a cross-session follower.
+ */
+static bool followNoteLocked(
+    uint8_t type, const uint8_t mac[6], const char *label, bool placeKnown, uint32_t cell,
+    uint8_t &placesOut, uint16_t &sightingsOut
+) {
+    const uint32_t hash = radar_follow::hashIdentity(type, mac);
+    const uint32_t nowEpoch = radarWallClockEpoch();
+    FollowRecord *rec = nullptr;
+    for (size_t i = 0; i < s_followCount; ++i) {
+        if (s_follow[i].hash == hash) {
+            rec = &s_follow[i];
+            break;
+        }
+    }
+    if (rec == nullptr) {
+        if (s_followCount < RADAR_FOLLOW_MAX) {
+            rec = &s_follow[s_followCount++];
+        } else {
+            size_t oldest = 0;
+            for (size_t i = 1; i < RADAR_FOLLOW_MAX; ++i) {
+                const uint32_t candidate = s_follow[i].lastEpoch;
+                const uint32_t current = s_follow[oldest].lastEpoch;
+                if (current == 0 || (candidate != 0 && candidate < current)) oldest = i;
+            }
+            rec = &s_follow[oldest];
+        }
+        *rec = FollowRecord{};
+        rec->hash = hash;
+        rec->type = type;
+        rec->firstEpoch = nowEpoch;
+    } else if (rec->firstEpoch == 0 && nowEpoch > 0) {
+        rec->firstEpoch = nowEpoch; // a clock became available after the first sighting
+    }
+    if (rec->sightings < 65535) ++rec->sightings;
+    if (nowEpoch > 0) rec->lastEpoch = nowEpoch;
+    if (label && label[0]) strncpy(rec->label, label, sizeof(rec->label) - 1);
+    if (placeKnown && cell != 0) {
+        if (rec->places == 0) {
+            rec->cellA = cell;
+            rec->places = 1;
+        } else if (cell != rec->cellA) {
+            rec->cellB = cell;
+            rec->places = radar_follow::kPlacesForFollow;
+        }
+    }
+    s_followDirty = true;
+    placesOut = rec->places;
+    sightingsOut = rec->sightings;
+    return radar_follow::isFollowing(rec->places, rec->firstEpoch, rec->lastEpoch);
+}
+
 static void radarUpsertTarget(
     RadarContext *ctx, RadarTargetType type, RadarCategory cat, uint8_t flags, const uint8_t mac[6],
-    const char *name, const char *subtype, int8_t rssi, int8_t ref1m, uint8_t channel, uint8_t authMode
+    const char *name, const char *subtype, int8_t rssi, int8_t ref1m, uint8_t channel, uint8_t authMode,
+    const radar_remoteid::Info *rid = nullptr
 ) {
     if (!ctx || !ctx->targets) return;
     uint32_t now = millis();
@@ -754,7 +972,11 @@ static void radarUpsertTarget(
         }
     }
 
-    slot.refRssi1m = ref1m;
+    const int8_t fallbackRefDb = (type == RadarTargetType::WIFI) ? radar_metrics::kDefaultWifiRefRssiDb
+                                                                 : radar_metrics::kDefaultBleRefRssiDb;
+    const int8_t calibratedRefDb =
+        (type == RadarTargetType::WIFI) ? ctx->calWifiRefDb : ctx->calBleRefDb;
+    slot.refRssi1m = radar_metrics::resolveRefRssiDb(ref1m, calibratedRefDb, fallbackRefDb);
     const float newDistM = radar_metrics::rssiToRangeM(slot.rssi, slot.refRssi1m, ctx->propagation);
     if (!newContact && prevSeenMs != 0 && prevDistM > 0.0f) {
         const float dtSec = (float)(now - prevSeenMs) / 1000.0f;
@@ -790,6 +1012,59 @@ static void radarUpsertTarget(
         slot.flags |= RFLAG_STALKER;
     }
 
+    // Remote ID: a decoded WGS84 fix is strictly better than the RSSI slot plot.
+    // When our own position is known, convert the reported position into local
+    // metres and treat it as a true fix (same plotting path as a triangulation).
+    if (rid != nullptr && rid->valid) {
+        slot.hasRid = true;
+        slot.ridUaType = rid->uaType;
+        slot.ridHasOperator = rid->hasSystem;
+        slot.ridAltM = rid->altitudeM;
+        slot.ridHeadingDeg = rid->headingDeg;
+        slot.ridSpeedMps = rid->speedMps;
+        if (rid->hasBasicId && rid->uasId[0]) {
+            strncpy(slot.ridUasId, rid->uasId, sizeof(slot.ridUasId) - 1);
+            slot.ridUasId[sizeof(slot.ridUasId) - 1] = '\0';
+        }
+        if (rid->hasSystem) {
+            slot.ridOpLat = rid->operatorLat;
+            slot.ridOpLon = rid->operatorLon;
+        }
+        slot.flags |= RFLAG_DRONE;
+
+        double ownLat = 0.0, ownLon = 0.0;
+        bool ownKnown = false;
+        if (ctx->gpsFix) {
+            ownLat = ctx->gpsLat;
+            ownLon = ctx->gpsLon;
+            ownKnown = true;
+        } else if (bruceLocation.hasLocation()) {
+            ownLat = bruceLocation.lat();
+            ownLon = bruceLocation.lon();
+            ownKnown = true;
+        }
+        if (rid->hasLocation) {
+            slot.ridLat = rid->lat;
+            slot.ridLon = rid->lon;
+            if (ownKnown) {
+                const double northM = (rid->lat - ownLat) * 111320.0;
+                const double eastM =
+                    (rid->lon - ownLon) * 111320.0 * cos(ownLat * (RADAR_PI / 180.0));
+                const float geometricDist = (float)sqrt(northM * northM + eastM * eastM);
+                if (!newContact && prevSeenMs != 0 && prevDistM > 0.0f) {
+                    const float dtSec = (float)(now - prevSeenMs) / 1000.0f;
+                    const float rawRate = radar_metrics::closureRateMps(prevDistM, geometricDist, dtSec);
+                    slot.closureMps = radar_metrics::filterClosureMps(slot.closureMps, rawRate);
+                }
+                slot.relX = (float)eastM;
+                slot.relY = (float)northM;
+                slot.hasTriangulated = true;
+                slot.distM = geometricDist;
+                slot.distSigmaM = 5.0f; // consumer GPS class fix from the broadcaster
+            }
+        }
+    }
+
     // Armed perimeter: latch an entry so one hovering contact cannot retrigger the
     // siren every sweep, and release it only once it is clearly outside again.
     if (ctx->perimeterM > 0.0f && slot.distM <= ctx->perimeterM) {
@@ -800,6 +1075,22 @@ static void radarUpsertTarget(
         }
     } else if (slot.distM > ctx->perimeterM * radar_metrics::kPerimeterHysteresis) {
         slot.insidePerimeter = false;
+    }
+
+    // Cross-session memory: an identity that reappears in a second place is
+    // likely following the operator, so upgrade it to an alert before grading.
+    if (ctx->followMemory) {
+        double ownLat = 0.0, ownLon = 0.0;
+        const bool placeKnown = currentOwnPosition(*ctx, ownLat, ownLon);
+        const uint32_t placeCell = placeKnown ? radar_follow::cellKey(ownLat, ownLon) : 0u;
+        const char *followLabel = slot.name[0] ? slot.name : (slot.subtype[0] ? slot.subtype : nullptr);
+        uint8_t places = 0;
+        uint16_t sightings = 0;
+        const bool following =
+            followNoteLocked((uint8_t)type, mac, followLabel, placeKnown, placeCell, places, sightings);
+        slot.followPlaces = places;
+        slot.followSightings = sightings;
+        if (following) slot.flags |= RFLAG_FOLLOW;
     }
 
     slot.priority = (uint8_t)radar_metrics::gradeContact(
@@ -822,16 +1113,19 @@ static void radarUpsertTarget(
     }
 
     // Capture newly triggered high-priority threat flags for security event logging
-    uint8_t newlyLogged = (slot.flags & (RFLAG_DRONE | RFLAG_STALKER | RFLAG_HACK_DEV | RFLAG_TRACKER)) &
-                          ~slot.loggedFlags;
+    uint8_t newlyLogged =
+        (slot.flags & (RFLAG_DRONE | RFLAG_STALKER | RFLAG_HACK_DEV | RFLAG_TRACKER | RFLAG_FOLLOW)) &
+        ~slot.loggedFlags;
     if (newlyLogged) slot.loggedFlags |= newlyLogged;
     // Track acquisition is logged only for contacts that already grade significant,
     // so the event ring stays a security timeline instead of a device census.
     const bool logAcquire = newContact && newlyLogged == 0 && slot.priority >= 2;
     const float loggedDistM = slot.distM;
+    const uint8_t loggedFollowPlaces = slot.followPlaces;
     char logLabel[22] = {0};
     if (newlyLogged || breach || logAcquire) {
-        if (slot.name[0]) strncpy(logLabel, slot.name, sizeof(logLabel) - 1);
+        if (slot.ridUasId[0]) strncpy(logLabel, slot.ridUasId, sizeof(logLabel) - 1);
+        else if (slot.name[0]) strncpy(logLabel, slot.name, sizeof(logLabel) - 1);
         else if (slot.subtype[0]) strncpy(logLabel, slot.subtype, sizeof(logLabel) - 1);
         else if (oui) strncpy(logLabel, oui, sizeof(logLabel) - 1);
         else snprintf(logLabel, sizeof(logLabel), "%02X:%02X:%02X", mac[3], mac[4], mac[5]);
@@ -854,7 +1148,11 @@ static void radarUpsertTarget(
     if (newlyLogged) {
         char evBuf[32];
         if (newlyLogged & RFLAG_DRONE) {
-            snprintf(evBuf, sizeof(evBuf), "UAV: %.22s", logLabel);
+            if (loggedHasRid && loggedAltM > 0.5f) {
+                snprintf(evBuf, sizeof(evBuf), "UAV-RID %.12s %.0fm", logLabel, loggedAltM);
+            } else {
+                snprintf(evBuf, sizeof(evBuf), "UAV: %.22s", logLabel);
+            }
             radarLogEvent(*ctx, TFT_ORANGE, evBuf);
         } else if (newlyLogged & RFLAG_HACK_DEV) {
             snprintf(evBuf, sizeof(evBuf), "RF-TOOL: %.18s", logLabel);
@@ -862,6 +1160,9 @@ static void radarUpsertTarget(
         } else if (newlyLogged & RFLAG_STALKER) {
             snprintf(evBuf, sizeof(evBuf), "STALKER: %.18s", logLabel);
             radarLogEvent(*ctx, TFT_MAGENTA, evBuf);
+        } else if (newlyLogged & RFLAG_FOLLOW) {
+            snprintf(evBuf, sizeof(evBuf), "FOLLOW: %.15s %up", logLabel, (unsigned)loggedFollowPlaces);
+            radarLogEvent(*ctx, TFT_RED, evBuf);
         } else if (newlyLogged & RFLAG_TRACKER) {
             snprintf(evBuf, sizeof(evBuf), "TRACKER: %.18s", logLabel);
             radarLogEvent(*ctx, TFT_RED, evBuf);
@@ -928,7 +1229,8 @@ class RadarBleCallbacks : public NimBLEScanCallbacks {
         uint8_t flags = 0;
         char subtype[14] = {0};
         int8_t ref1m = -59;
-        classifyBleDevice(dev, mac, nm, cat, flags, subtype, sizeof(subtype), ref1m);
+        radar_remoteid::Info rid;
+        classifyBleDevice(dev, mac, nm, cat, flags, subtype, sizeof(subtype), ref1m, rid);
 
         radarUpsertTarget(
             s_radarCtx,
@@ -941,7 +1243,8 @@ class RadarBleCallbacks : public NimBLEScanCallbacks {
             (int8_t)dev->getRSSI(),
             ref1m,
             0,
-            0
+            0,
+            rid.valid ? &rid : nullptr
         );
     }
 };
@@ -1420,6 +1723,11 @@ static ScopeHudMetrics drawRadarHud(
     snprintf(leftHdr, sizeof(leftHdr), "%s %.0fm", modeShort(mode), ctx.rangeMaxM);
     tft.setTextColor(bright, COL_HEADER_BG);
     tft.drawString(leftHdr, hudX + 9, y + 2, 1);
+    // Recent CSI presence verdict, kept visible briefly after the window.
+    if (ctx.csiLastState >= 2 && (millis() - ctx.csiLastMs) < 15000) {
+        const int dotX = hudX + 9 + (int)strlen(leftHdr) * LW + 5;
+        tft.fillCircle(dotX, y + (LH + 4) / 2, 2, ctx.csiLastState == 3 ? TFT_RED : TFT_YELLOW);
+    }
 
     int rightEdge = hudX + hudW - 2;
     if (alertCnt > 0) {
@@ -2403,6 +2711,18 @@ static void showDeviceInspector(
     else if (t.flags & RFLAG_TRACKER) seenVal += "  [TRACKER!]";
     drawKV("Intel", seenVal, (t.flags ? TFT_RED : TFT_CYAN));
 
+    if (t.followPlaces > 0) {
+        char placesBuf[40];
+        snprintf(
+            placesBuf,
+            sizeof(placesBuf),
+            "%u place(s), %u sighting(s)",
+            (unsigned)t.followPlaces,
+            (unsigned)t.followSightings
+        );
+        drawKV("Places", String(placesBuf), (t.flags & RFLAG_FOLLOW) ? TFT_RED : TFT_CYAN);
+    }
+
     char coordBuf[40];
     if (t.hasTriangulated) {
         float brg = vectorToBearingDeg(t.relX, t.relY);
@@ -2499,7 +2819,8 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarCont
         return;
     }
     f.println("ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,"
-              "rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss");
+              "rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss,"
+              "follow_places,follow_sightings");
     uint32_t now = millis();
     for (const auto &t : list) {
         const char *oui = lookupOuiVendor(t.mac);
@@ -2508,7 +2829,7 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarCont
         if (!t.hasGps) bruceLocation.estimateTargetGps(t.relX, t.relY, outLat, outLon);
         f.printf(
             "%lu,%s,%s,%s,%s,\"%s\",%s,%s,%u,%d,%d,%.2f,%u,%lu,0x%02X,%.2f,%.2f,%.6f,%.6f,"
-            "%.2f,%.2f,%u,%u,%s\n",
+            "%.2f,%.2f,%u,%u,%s,%u,%u\n",
             (unsigned long)t.lastSeenMs,
             t.type == RadarTargetType::WIFI ? "WIFI" : "BLE",
             categoryName(t.category),
@@ -2532,7 +2853,9 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarCont
             t.closureMps,
             (unsigned)t.priority,
             t.insidePerimeter ? 1 : 0,
-            radar_metrics::propagationLabel(ctx.propagation)
+            radar_metrics::propagationLabel(ctx.propagation),
+            (unsigned)t.followPlaces,
+            (unsigned)t.followSightings
         );
     }
     f.close();
@@ -2783,6 +3106,147 @@ static void runTriangulateWizard(
     }
 }
 
+/*
+ * One-point range calibration. The operator holds the device exactly one metre
+ * from a chosen emitter; the sampled RSSI becomes the reference the log-distance
+ * model inverts. It is persisted next to the other radar state so a calibrated
+ * deployment keeps its accuracy across reboots and radios.
+ */
+constexpr const char *RADAR_CAL_PATH = "/radar_cal.json";
+constexpr int8_t RADAR_CAL_MIN_DB = -90;
+constexpr int8_t RADAR_CAL_MAX_DB = -30;
+
+static FS *radarStateFs() {
+    if (setupSdCard()) return &SD;
+    if (checkLittleFsSize()) return &LittleFS;
+    return nullptr;
+}
+
+static void loadRadarCalibration(RadarContext &ctx) {
+    FS *fs = radarStateFs();
+    if (!fs) return;
+    File f = fs->open(RADAR_CAL_PATH, FILE_READ);
+    if (!f) return;
+    JsonDocument doc;
+    const DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err) return;
+    const int wifiRef = doc["wifi_ref_db"] | radar_metrics::kNoRefRssiDb;
+    const int bleRef = doc["ble_ref_db"] | radar_metrics::kNoRefRssiDb;
+    ctx.calWifiRefDb = radar_metrics::isValidRefRssiDb(wifiRef) ? (int8_t)wifiRef : radar_metrics::kNoRefRssiDb;
+    ctx.calBleRefDb = radar_metrics::isValidRefRssiDb(bleRef) ? (int8_t)bleRef : radar_metrics::kNoRefRssiDb;
+}
+
+static bool saveRadarCalibration(const RadarContext &ctx) {
+    FS *fs = radarStateFs();
+    if (!fs) return false;
+    File f = fs->open(RADAR_CAL_PATH, FILE_WRITE);
+    if (!f) return false;
+    JsonDocument doc;
+    doc["wifi_ref_db"] = (int)ctx.calWifiRefDb;
+    doc["ble_ref_db"] = (int)ctx.calBleRefDb;
+    doc["updated_ms"] = (unsigned long)millis();
+    const size_t written = serializeJson(doc, f);
+    f.close();
+    return written > 0;
+}
+
+// Re-derive cached ranges after a calibration so the new reference is visible at
+// once instead of waiting for the next sweep of every contact.
+static void applyCalibration(RadarContext &ctx, RadarTargetType type) {
+    portENTER_CRITICAL(&ctx.mux);
+    for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) {
+        RadarTarget &t = ctx.targets[i];
+        if (!t.active || t.type != type) continue;
+        const int8_t calibratedRefDb =
+            (type == RadarTargetType::WIFI) ? ctx.calWifiRefDb : ctx.calBleRefDb;
+        const int8_t fallbackRefDb = (type == RadarTargetType::WIFI)
+                                         ? radar_metrics::kDefaultWifiRefRssiDb
+                                         : radar_metrics::kDefaultBleRefRssiDb;
+        t.refRssi1m = radar_metrics::resolveRefRssiDb(
+            radar_metrics::kNoRefRssiDb, calibratedRefDb, fallbackRefDb
+        );
+        t.distM = radar_metrics::rssiToRangeM((float)t.rssi, (float)t.refRssi1m, ctx.propagation);
+        t.distSigmaM = radar_metrics::rangeSigmaM(t.distM, t.rssiSigmaDb, ctx.propagation);
+        t.closureMps = 0.0f;
+        t.priority = (uint8_t)radar_metrics::gradeContact(
+            (t.flags & RFLAG_ANY_ALERT) != 0, t.insidePerimeter, t.distM, t.closureMps
+        );
+        if (!t.hasTriangulated) {
+            t.relX = t.distM * cosf(t.angleRad);
+            t.relY = -t.distM * sinf(t.angleRad);
+        }
+    }
+    portEXIT_CRITICAL(&ctx.mux);
+}
+
+static void runCalibrationWizard(
+    RadarContext &ctx, const std::vector<RadarTarget> &list, bool timeSliced, bool &wifiAvailable,
+    bool &bleAvailable, NimBLEScan *&radarScan
+) {
+    RadarTarget target;
+    if (!pickTarget(ctx, list, "Calibrate @1m", target)) return;
+
+    const char *radio = (target.type == RadarTargetType::WIFI) ? "WiFi" : "BLE";
+    const int8_t currentRef = (target.type == RadarTargetType::WIFI) ? ctx.calWifiRefDb : ctx.calBleRefDb;
+
+    drawMainBorderWithTitle("Range Calibration");
+    int x = BORDER_PAD_X + 6;
+    int y = BORDER_PAD_Y + FM * LH + 6;
+    tft.setTextSize(FP);
+    tft.setTextColor(TFT_CYAN, bruceConfig.bgColor);
+    tft.drawString(String(radio) + ": " + targetDisplayName(target), x, y, 1);
+    y += LH + 6;
+
+    tft.setTextColor(TFT_WHITE, bruceConfig.bgColor);
+    tft.drawString(bruce_i18n::tr("Hold exactly 1 m from this emitter."), x, y, 1);
+    y += LH + 4;
+    tft.setTextColor(TFT_LIGHTGREY, bruceConfig.bgColor);
+    tft.drawString(bruce_i18n::tr("RSSI at 1 m replaces the guessed default."), x, y, 1);
+    y += LH + 6;
+
+    char refBuf[40];
+    if (currentRef != radar_metrics::kNoRefRssiDb) {
+        snprintf(refBuf, sizeof(refBuf), "Current %s ref: %d dBm", radio, (int)currentRef);
+    } else {
+        snprintf(refBuf, sizeof(refBuf), "Current %s ref: default", radio);
+    }
+    tft.setTextColor(COL_QIANKUN_GOLD, bruceConfig.bgColor);
+    tft.drawString(refBuf, x, y, 1);
+
+    printCenterFootnote("SEL=Sample  ESC=Cancel");
+    check(SelPress);
+    check(EscPress);
+    while (!returnToMenu) {
+        if (check(EscPress)) return;
+        if (check(SelPress)) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    tft.setTextColor(TFT_CYAN, bruceConfig.bgColor);
+    tft.drawCentreString(bruce_i18n::tr("Sampling signal..."), tftWidth / 2, y + LH + 8, 1);
+    float sampledDist = 0.0f;
+    int8_t sampledRssi = target.rssi;
+    int nearbyBle = 0;
+    const bool gotSample = sampleTargetDistance(
+        ctx, target, timeSliced, wifiAvailable, bleAvailable, radarScan, sampledDist, sampledRssi, nearbyBle
+    );
+    if (!gotSample) {
+        displayWarning("Weak signal: calibration cancelled", true);
+        return;
+    }
+
+    const int8_t calibrated = (int8_t)constrain((int)sampledRssi, RADAR_CAL_MIN_DB, RADAR_CAL_MAX_DB);
+    if (target.type == RadarTargetType::WIFI) ctx.calWifiRefDb = calibrated;
+    else ctx.calBleRefDb = calibrated;
+    applyCalibration(ctx, target.type);
+    const bool saved = saveRadarCalibration(ctx);
+
+    char resultBuf[44];
+    snprintf(resultBuf, sizeof(resultBuf), "%s ref = %d dBm (%s)", radio, (int)calibrated, saved ? "saved" : "RAM only");
+    displaySuccess(resultBuf, true);
+}
+
 static bool gpsPinsSafeToOpen() {
     int rx = bruceConfigPins.gps_bus.rx;
     int tx = bruceConfigPins.gps_bus.tx;
@@ -2825,6 +3289,8 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
         return;
     }
     s_radarCtx = &ctx;
+    ctx.followMemory = true;
+    loadFollowMemory();
 
     RadarTouchZoneGuard touchGuard;
     bruceLocation.ensureLoaded();
@@ -3222,6 +3688,9 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             }
         }
 
+        // 0a) Persist follower sightings without blocking the radio loop.
+        flushFollowMemoryIfDue(now);
+
         // 0b) Periodic RF-anchor positioning & whole-app location synchronization (~every 4s)
         if (now - lastLocSyncMs >= 4000) {
             lastLocSyncMs = now;
@@ -3289,7 +3758,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                         ssid.c_str(),
                         wifiAuthShort(auth),
                         (int8_t)WiFi.RSSI(i),
-                        -45,
+                        radar_metrics::kNoRefRssiDb,
                         (uint8_t)WiFi.channel(i),
                         auth
                     );
@@ -3680,6 +4149,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                 ACT_INSPECT,
                 ACT_FOXHUNT,
                 ACT_TRIANGULATE,
+                ACT_CSI_PRESENCE,
                 ACT_AUTOLOCK,
                 ACT_UNLOCK,
                 ACT_GEIGER,
@@ -3708,6 +4178,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             menuOpts.push_back({"Inspect Target", [&]() { act = ACT_INSPECT; }});
             menuOpts.push_back({"Fox-Hunt / Geiger", [&]() { act = ACT_FOXHUNT; }});
             menuOpts.push_back({"Locate / Triangulate", [&]() { act = ACT_TRIANGULATE; }});
+            menuOpts.push_back({"CSI Presence 8s", [&]() { act = ACT_CSI_PRESENCE; }});
             if (ctx.hasLocked) {
                 menuOpts.push_back({"Unlock Target", [&]() { act = ACT_UNLOCK; }});
                 menuOpts.push_back({ctx.geigerAudio ? "Geiger Beep: ON" : "Geiger Beep: OFF",
@@ -3785,6 +4256,110 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                         runTriangulateWizard(ctx, chosen, timeSliced, wifiAvailable, bleAvailable, radarScan);
                         if (bruceLocation.hasLocation()) bruceLocation.save();
                     }
+                    break;
+                }
+                case ACT_CSI_PRESENCE: {
+                    RadarTarget ap{};
+                    bool haveAp = false;
+                    if (ctx.hasLocked && ctx.lockedType == RadarTargetType::WIFI) {
+                        for (const auto &v : visible) {
+                            if (isSameTarget(v, ctx.lockedType, ctx.lockedMac)) {
+                                ap = v;
+                                haveAp = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!haveAp) {
+                        std::vector<RadarTarget> wifiOnly;
+                        for (const auto &v : snapshotTargets(ctx, mode, true)) {
+                            if (v.type == RadarTargetType::WIFI) wifiOnly.push_back(v);
+                        }
+                        haveAp = pickTarget(ctx, wifiOnly, "CSI Presence: pick AP", ap);
+                    }
+                    if (!haveAp) break;
+
+                    stopAllScans();
+                    teardownBle();
+                    // The window owns the radio for at most 8 s; the tactical sweep
+                    // resumes as soon as begin/poll/end returns.
+                    if (!csi_presence_begin(ap.channel, ap.mac)) {
+                        displayWarning("CSI unavailable (RAM/board)", true);
+                        lastSweepEndMs = 0;
+                        break;
+                    }
+
+                    drawMainBorderWithTitle("CSI Presence");
+                    const int px = BORDER_PAD_X + 6;
+                    int py = BORDER_PAD_Y + FM * LH + 8;
+                    const int pw = tftWidth - 2 * BORDER_PAD_X - 12;
+                    const int barH = 10;
+                    uint32_t started = millis();
+                    uint32_t lastDraw = 0;
+                    CsiPresenceSnapshot snap;
+                    bool motionSeen = false;
+                    bool presenceSeen = false;
+                    printCenterFootnote("ESC=Stop  radio paused");
+                    while (!returnToMenu && !check(EscPress) && millis() - started < 8000) {
+                        csi_presence_poll(snap);
+                        if (snap.state == 3) motionSeen = true;
+                        else if (snap.state == 2) presenceSeen = true;
+                        if (millis() - lastDraw >= 200) {
+                            lastDraw = millis();
+                            uint16_t col = (snap.state == 3)
+                                               ? TFT_RED
+                                               : ((snap.state == 2)
+                                                      ? TFT_YELLOW
+                                                      : ((snap.state == 1) ? COL_TAC_GREEN : TFT_CYAN));
+                            const char *lbl = (snap.state == 3)   ? "MOTION!"
+                                              : (snap.state == 2) ? "PRESENCE"
+                                              : (snap.state == 1) ? "STILL"
+                                                                  : "CALIB";
+                            tft.setTextSize(FM);
+                            tft.setTextColor(col, bruceConfig.bgColor);
+                            tft.drawCentreString(lbl, tftWidth / 2, py, 1);
+                            tft.setTextSize(1);
+                            const int by = py + FM * LH + 8;
+                            tft.fillRect(px, by, pw, barH, COL_PANEL_BG);
+                            const int fill = (pw * (int)snap.score) / 100;
+                            if (fill > 0) tft.fillRect(px, by, fill, barH, col);
+                            char info[52];
+                            snprintf(
+                                info,
+                                sizeof(info),
+                                "%s CH%u %ddBm %lu f %lus",
+                                snap.nativeCsi ? "CSI" : "RSSI",
+                                (unsigned)ap.channel,
+                                (int)snap.rssi,
+                                (unsigned long)snap.frames,
+                                (unsigned long)((millis() - started) / 1000)
+                            );
+                            tft.setTextColor(uiTextMutedColor(), bruceConfig.bgColor);
+                            tft.drawString(info, px, by + barH + 6, 1);
+                        }
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                    }
+                    csi_presence_end();
+                    ctx.csiLastState = motionSeen ? 3 : (presenceSeen ? 2 : 1);
+                    ctx.csiLastMs = millis();
+                    if (motionSeen || presenceSeen) {
+                        radarEmitBeep(motionSeen ? 900 : 1300, 140, 3);
+                        char ev[32];
+                        snprintf(
+                            ev, sizeof(ev), "CSI %s %ddBm", motionSeen ? "MOTION" : "PRESENCE", (int)snap.rssi
+                        );
+                        radarLogEvent(ctx, motionSeen ? TFT_RED : TFT_YELLOW, ev);
+                        displaySuccess(motionSeen ? "Human motion detected" : "Presence detected", true);
+                    } else {
+                        displayInfo("No motion in window", true);
+                    }
+                    wifiAvailable = (WiFi.getMode() != WIFI_MODE_NULL);
+                    bleAvailable = false;
+                    radarScan = nullptr;
+                    drawLayout();
+                    lastHudMs = 0;
+                    lastSweepEndMs = 0;
+                    nextIsBle = false;
                     break;
                 }
                 case ACT_AUTOLOCK:
@@ -3897,6 +4472,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
         Serial2.end();
         ioExpander.turnPinOnOff(IO_EXP_GPS, LOW);
     }
+    saveFollowMemory();
     s_radarCtx = nullptr;
     free(ctx.targets);
     check(SelPress);
@@ -3916,6 +4492,7 @@ void radar_locate_setup() {
         return;
     }
     s_radarCtx = &ctx;
+    loadRadarCalibration(ctx);
 
     bool timeSliced = !psramFound();
     bool wifiAvailable = (WiFi.getMode() != WIFI_MODE_NULL);
@@ -3990,7 +4567,7 @@ void radar_locate_setup() {
                 ssid.c_str(),
                 wifiAuthShort(auth),
                 (int8_t)WiFi.RSSI(i),
-                -45,
+                radar_metrics::kNoRefRssiDb,
                 (uint8_t)WiFi.channel(i),
                 auth
             );
