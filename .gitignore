@@ -31,3 +31,7 @@ NezhaCyber-*.bin
 # Python bytecode cache
 __pycache__/
 *.py[cod]
+
+# Host syntax-check dependency files (-MMD) and clangd index cache
+*.d
+.cache/
