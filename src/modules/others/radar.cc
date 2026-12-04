@@ -39,6 +39,7 @@ static inline bool radioSafeBleInit(const std::string &name, bool = true) {
 #include "core/wifi/wifi_common.h"
 #include "modules/ble/ble_common.h"
 #include "modules/others/audio.h"
+#include "modules/wifi/csi_radar.h"
 #include <NimBLEDevice.h>
 #include <TinyGPS++.h>
 #include <WiFi.h>
@@ -1638,6 +1639,11 @@ static ScopeHudMetrics drawRadarHud(
     snprintf(leftHdr, sizeof(leftHdr), "%s %.0fm", modeShort(mode), ctx.rangeMaxM);
     tft.setTextColor(bright, COL_HEADER_BG);
     tft.drawString(leftHdr, hudX + 9, y + 2, 1);
+    // Recent CSI presence verdict, kept visible briefly after the window.
+    if (ctx.csiLastState >= 2 && (millis() - ctx.csiLastMs) < 15000) {
+        const int dotX = hudX + 9 + (int)strlen(leftHdr) * LW + 5;
+        tft.fillCircle(dotX, y + (LH + 4) / 2, 2, ctx.csiLastState == 3 ? TFT_RED : TFT_YELLOW);
+    }
 
     int rightEdge = hudX + hudW - 2;
     if (alertCnt > 0) {
@@ -3918,6 +3924,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                 ACT_INSPECT,
                 ACT_FOXHUNT,
                 ACT_TRIANGULATE,
+                ACT_CSI_PRESENCE,
                 ACT_AUTOLOCK,
                 ACT_UNLOCK,
                 ACT_GEIGER,
@@ -3946,6 +3953,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             menuOpts.push_back({"Inspect Target", [&]() { act = ACT_INSPECT; }});
             menuOpts.push_back({"Fox-Hunt / Geiger", [&]() { act = ACT_FOXHUNT; }});
             menuOpts.push_back({"Locate / Triangulate", [&]() { act = ACT_TRIANGULATE; }});
+            menuOpts.push_back({"CSI Presence 8s", [&]() { act = ACT_CSI_PRESENCE; }});
             if (ctx.hasLocked) {
                 menuOpts.push_back({"Unlock Target", [&]() { act = ACT_UNLOCK; }});
                 menuOpts.push_back({ctx.geigerAudio ? "Geiger Beep: ON" : "Geiger Beep: OFF",
@@ -4023,6 +4031,110 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                         runTriangulateWizard(ctx, chosen, timeSliced, wifiAvailable, bleAvailable, radarScan);
                         if (bruceLocation.hasLocation()) bruceLocation.save();
                     }
+                    break;
+                }
+                case ACT_CSI_PRESENCE: {
+                    RadarTarget ap{};
+                    bool haveAp = false;
+                    if (ctx.hasLocked && ctx.lockedType == RadarTargetType::WIFI) {
+                        for (const auto &v : visible) {
+                            if (isSameTarget(v, ctx.lockedType, ctx.lockedMac)) {
+                                ap = v;
+                                haveAp = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!haveAp) {
+                        std::vector<RadarTarget> wifiOnly;
+                        for (const auto &v : snapshotTargets(ctx, mode, true)) {
+                            if (v.type == RadarTargetType::WIFI) wifiOnly.push_back(v);
+                        }
+                        haveAp = pickTarget(ctx, wifiOnly, "CSI Presence: pick AP", ap);
+                    }
+                    if (!haveAp) break;
+
+                    stopAllScans();
+                    teardownBle();
+                    // The window owns the radio for at most 8 s; the tactical sweep
+                    // resumes as soon as begin/poll/end returns.
+                    if (!csi_presence_begin(ap.channel, ap.mac)) {
+                        displayWarning("CSI unavailable (RAM/board)", true);
+                        lastSweepEndMs = 0;
+                        break;
+                    }
+
+                    drawMainBorderWithTitle("CSI Presence");
+                    const int px = BORDER_PAD_X + 6;
+                    int py = BORDER_PAD_Y + FM * LH + 8;
+                    const int pw = tftWidth - 2 * BORDER_PAD_X - 12;
+                    const int barH = 10;
+                    uint32_t started = millis();
+                    uint32_t lastDraw = 0;
+                    CsiPresenceSnapshot snap;
+                    bool motionSeen = false;
+                    bool presenceSeen = false;
+                    printCenterFootnote("ESC=Stop  radio paused");
+                    while (!returnToMenu && !check(EscPress) && millis() - started < 8000) {
+                        csi_presence_poll(snap);
+                        if (snap.state == 3) motionSeen = true;
+                        else if (snap.state == 2) presenceSeen = true;
+                        if (millis() - lastDraw >= 200) {
+                            lastDraw = millis();
+                            uint16_t col = (snap.state == 3)
+                                               ? TFT_RED
+                                               : ((snap.state == 2)
+                                                      ? TFT_YELLOW
+                                                      : ((snap.state == 1) ? COL_TAC_GREEN : TFT_CYAN));
+                            const char *lbl = (snap.state == 3)   ? "MOTION!"
+                                              : (snap.state == 2) ? "PRESENCE"
+                                              : (snap.state == 1) ? "STILL"
+                                                                  : "CALIB";
+                            tft.setTextSize(FM);
+                            tft.setTextColor(col, bruceConfig.bgColor);
+                            tft.drawCentreString(lbl, tftWidth / 2, py, 1);
+                            tft.setTextSize(1);
+                            const int by = py + FM * LH + 8;
+                            tft.fillRect(px, by, pw, barH, COL_PANEL_BG);
+                            const int fill = (pw * (int)snap.score) / 100;
+                            if (fill > 0) tft.fillRect(px, by, fill, barH, col);
+                            char info[52];
+                            snprintf(
+                                info,
+                                sizeof(info),
+                                "%s CH%u %ddBm %lu f %lus",
+                                snap.nativeCsi ? "CSI" : "RSSI",
+                                (unsigned)ap.channel,
+                                (int)snap.rssi,
+                                (unsigned long)snap.frames,
+                                (unsigned long)((millis() - started) / 1000)
+                            );
+                            tft.setTextColor(uiTextMutedColor(), bruceConfig.bgColor);
+                            tft.drawString(info, px, by + barH + 6, 1);
+                        }
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                    }
+                    csi_presence_end();
+                    ctx.csiLastState = motionSeen ? 3 : (presenceSeen ? 2 : 1);
+                    ctx.csiLastMs = millis();
+                    if (motionSeen || presenceSeen) {
+                        radarEmitBeep(motionSeen ? 900 : 1300, 140, 3);
+                        char ev[32];
+                        snprintf(
+                            ev, sizeof(ev), "CSI %s %ddBm", motionSeen ? "MOTION" : "PRESENCE", (int)snap.rssi
+                        );
+                        radarLogEvent(ctx, motionSeen ? TFT_RED : TFT_YELLOW, ev);
+                        displaySuccess(motionSeen ? "Human motion detected" : "Presence detected", true);
+                    } else {
+                        displayInfo("No motion in window", true);
+                    }
+                    wifiAvailable = (WiFi.getMode() != WIFI_MODE_NULL);
+                    bleAvailable = false;
+                    radarScan = nullptr;
+                    drawLayout();
+                    lastHudMs = 0;
+                    lastSweepEndMs = 0;
+                    nextIsBle = false;
                     break;
                 }
                 case ACT_AUTOLOCK:
