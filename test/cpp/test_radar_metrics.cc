@@ -115,6 +115,23 @@ TEST_CASE(priority_grading_uses_only_measured_inputs) {
     ASSERT_TRUE(gradeContact(false, false, 40.0f, 9.0f) == Priority::CLEAR);
 }
 
+TEST_CASE(one_point_calibration_reference_resolution) {
+    // An advertised reference (BLE TX power / iBeacon calibration) always wins.
+    ASSERT_EQ((int)resolveRefRssiDb(-62, -41, kDefaultBleRefRssiDb), -62);
+    // Otherwise the operator's one-point calibration replaces the guessed default.
+    ASSERT_EQ((int)resolveRefRssiDb(kNoRefRssiDb, -41, kDefaultWifiRefRssiDb), -41);
+    ASSERT_EQ((int)resolveRefRssiDb(0, -57, kDefaultBleRefRssiDb), -57);
+    // With neither, the per-radio default keeps ranging usable out of the box.
+    ASSERT_EQ((int)resolveRefRssiDb(kNoRefRssiDb, kNoRefRssiDb, kDefaultWifiRefRssiDb), -45);
+    ASSERT_EQ((int)resolveRefRssiDb(kNoRefRssiDb, kNoRefRssiDb, kDefaultBleRefRssiDb), -59);
+    // Implausible values on either side are rejected instead of poisoing the model.
+    ASSERT_EQ((int)resolveRefRssiDb(-100, -41, kDefaultWifiRefRssiDb), -41);
+    ASSERT_EQ((int)resolveRefRssiDb(kNoRefRssiDb, 0, kDefaultBleRefRssiDb), -59);
+    ASSERT_FALSE(isValidRefRssiDb(-20));
+    ASSERT_FALSE(isValidRefRssiDb(-96));
+    ASSERT_TRUE(isValidRefRssiDb(-59));
+}
+
 TEST_CASE(labels_and_model_cycle_are_exhaustive) {
     ASSERT_STREQ(priorityLabel(Priority::CRITICAL), "CRIT");
     ASSERT_STREQ(priorityLabel(Priority::HIGH), "HIGH");

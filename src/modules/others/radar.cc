@@ -523,7 +523,9 @@ static void classifyBleDevice(
     cat = RadarCategory::BLE_GENERIC;
     flags = 0;
     subtypeBuf[0] = '\0';
-    ref1m = -59;
+    // Leave the reference unset; the caller resolves operator calibration or the
+    // per-radio default only after every advertisement field has been inspected.
+    ref1m = radar_metrics::kNoRefRssiDb;
 
     if (dev->haveTXPower()) {
         int8_t tx = dev->getTXPower();
@@ -970,7 +972,11 @@ static void radarUpsertTarget(
         }
     }
 
-    slot.refRssi1m = ref1m;
+    const int8_t fallbackRefDb = (type == RadarTargetType::WIFI) ? radar_metrics::kDefaultWifiRefRssiDb
+                                                                 : radar_metrics::kDefaultBleRefRssiDb;
+    const int8_t calibratedRefDb =
+        (type == RadarTargetType::WIFI) ? ctx->calWifiRefDb : ctx->calBleRefDb;
+    slot.refRssi1m = radar_metrics::resolveRefRssiDb(ref1m, calibratedRefDb, fallbackRefDb);
     const float newDistM = radar_metrics::rssiToRangeM(slot.rssi, slot.refRssi1m, ctx->propagation);
     if (!newContact && prevSeenMs != 0 && prevDistM > 0.0f) {
         const float dtSec = (float)(now - prevSeenMs) / 1000.0f;
@@ -3100,6 +3106,147 @@ static void runTriangulateWizard(
     }
 }
 
+/*
+ * One-point range calibration. The operator holds the device exactly one metre
+ * from a chosen emitter; the sampled RSSI becomes the reference the log-distance
+ * model inverts. It is persisted next to the other radar state so a calibrated
+ * deployment keeps its accuracy across reboots and radios.
+ */
+constexpr const char *RADAR_CAL_PATH = "/radar_cal.json";
+constexpr int8_t RADAR_CAL_MIN_DB = -90;
+constexpr int8_t RADAR_CAL_MAX_DB = -30;
+
+static FS *radarStateFs() {
+    if (setupSdCard()) return &SD;
+    if (checkLittleFsSize()) return &LittleFS;
+    return nullptr;
+}
+
+static void loadRadarCalibration(RadarContext &ctx) {
+    FS *fs = radarStateFs();
+    if (!fs) return;
+    File f = fs->open(RADAR_CAL_PATH, FILE_READ);
+    if (!f) return;
+    JsonDocument doc;
+    const DeserializationError err = deserializeJson(doc, f);
+    f.close();
+    if (err) return;
+    const int wifiRef = doc["wifi_ref_db"] | radar_metrics::kNoRefRssiDb;
+    const int bleRef = doc["ble_ref_db"] | radar_metrics::kNoRefRssiDb;
+    ctx.calWifiRefDb = radar_metrics::isValidRefRssiDb(wifiRef) ? (int8_t)wifiRef : radar_metrics::kNoRefRssiDb;
+    ctx.calBleRefDb = radar_metrics::isValidRefRssiDb(bleRef) ? (int8_t)bleRef : radar_metrics::kNoRefRssiDb;
+}
+
+static bool saveRadarCalibration(const RadarContext &ctx) {
+    FS *fs = radarStateFs();
+    if (!fs) return false;
+    File f = fs->open(RADAR_CAL_PATH, FILE_WRITE);
+    if (!f) return false;
+    JsonDocument doc;
+    doc["wifi_ref_db"] = (int)ctx.calWifiRefDb;
+    doc["ble_ref_db"] = (int)ctx.calBleRefDb;
+    doc["updated_ms"] = (unsigned long)millis();
+    const size_t written = serializeJson(doc, f);
+    f.close();
+    return written > 0;
+}
+
+// Re-derive cached ranges after a calibration so the new reference is visible at
+// once instead of waiting for the next sweep of every contact.
+static void applyCalibration(RadarContext &ctx, RadarTargetType type) {
+    portENTER_CRITICAL(&ctx.mux);
+    for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) {
+        RadarTarget &t = ctx.targets[i];
+        if (!t.active || t.type != type) continue;
+        const int8_t calibratedRefDb =
+            (type == RadarTargetType::WIFI) ? ctx.calWifiRefDb : ctx.calBleRefDb;
+        const int8_t fallbackRefDb = (type == RadarTargetType::WIFI)
+                                         ? radar_metrics::kDefaultWifiRefRssiDb
+                                         : radar_metrics::kDefaultBleRefRssiDb;
+        t.refRssi1m = radar_metrics::resolveRefRssiDb(
+            radar_metrics::kNoRefRssiDb, calibratedRefDb, fallbackRefDb
+        );
+        t.distM = radar_metrics::rssiToRangeM((float)t.rssi, (float)t.refRssi1m, ctx.propagation);
+        t.distSigmaM = radar_metrics::rangeSigmaM(t.distM, t.rssiSigmaDb, ctx.propagation);
+        t.closureMps = 0.0f;
+        t.priority = (uint8_t)radar_metrics::gradeContact(
+            (t.flags & RFLAG_ANY_ALERT) != 0, t.insidePerimeter, t.distM, t.closureMps
+        );
+        if (!t.hasTriangulated) {
+            t.relX = t.distM * cosf(t.angleRad);
+            t.relY = -t.distM * sinf(t.angleRad);
+        }
+    }
+    portEXIT_CRITICAL(&ctx.mux);
+}
+
+static void runCalibrationWizard(
+    RadarContext &ctx, const std::vector<RadarTarget> &list, bool timeSliced, bool &wifiAvailable,
+    bool &bleAvailable, NimBLEScan *&radarScan
+) {
+    RadarTarget target;
+    if (!pickTarget(ctx, list, "Calibrate @1m", target)) return;
+
+    const char *radio = (target.type == RadarTargetType::WIFI) ? "WiFi" : "BLE";
+    const int8_t currentRef = (target.type == RadarTargetType::WIFI) ? ctx.calWifiRefDb : ctx.calBleRefDb;
+
+    drawMainBorderWithTitle("Range Calibration");
+    int x = BORDER_PAD_X + 6;
+    int y = BORDER_PAD_Y + FM * LH + 6;
+    tft.setTextSize(FP);
+    tft.setTextColor(TFT_CYAN, bruceConfig.bgColor);
+    tft.drawString(String(radio) + ": " + targetDisplayName(target), x, y, 1);
+    y += LH + 6;
+
+    tft.setTextColor(TFT_WHITE, bruceConfig.bgColor);
+    tft.drawString(bruce_i18n::tr("Hold exactly 1 m from this emitter."), x, y, 1);
+    y += LH + 4;
+    tft.setTextColor(TFT_LIGHTGREY, bruceConfig.bgColor);
+    tft.drawString(bruce_i18n::tr("RSSI at 1 m replaces the guessed default."), x, y, 1);
+    y += LH + 6;
+
+    char refBuf[40];
+    if (currentRef != radar_metrics::kNoRefRssiDb) {
+        snprintf(refBuf, sizeof(refBuf), "Current %s ref: %d dBm", radio, (int)currentRef);
+    } else {
+        snprintf(refBuf, sizeof(refBuf), "Current %s ref: default", radio);
+    }
+    tft.setTextColor(COL_QIANKUN_GOLD, bruceConfig.bgColor);
+    tft.drawString(refBuf, x, y, 1);
+
+    printCenterFootnote("SEL=Sample  ESC=Cancel");
+    check(SelPress);
+    check(EscPress);
+    while (!returnToMenu) {
+        if (check(EscPress)) return;
+        if (check(SelPress)) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    tft.setTextColor(TFT_CYAN, bruceConfig.bgColor);
+    tft.drawCentreString(bruce_i18n::tr("Sampling signal..."), tftWidth / 2, y + LH + 8, 1);
+    float sampledDist = 0.0f;
+    int8_t sampledRssi = target.rssi;
+    int nearbyBle = 0;
+    const bool gotSample = sampleTargetDistance(
+        ctx, target, timeSliced, wifiAvailable, bleAvailable, radarScan, sampledDist, sampledRssi, nearbyBle
+    );
+    if (!gotSample) {
+        displayWarning("Weak signal: calibration cancelled", true);
+        return;
+    }
+
+    const int8_t calibrated = (int8_t)constrain((int)sampledRssi, RADAR_CAL_MIN_DB, RADAR_CAL_MAX_DB);
+    if (target.type == RadarTargetType::WIFI) ctx.calWifiRefDb = calibrated;
+    else ctx.calBleRefDb = calibrated;
+    applyCalibration(ctx, target.type);
+    const bool saved = saveRadarCalibration(ctx);
+
+    char resultBuf[44];
+    snprintf(resultBuf, sizeof(resultBuf), "%s ref = %d dBm (%s)", radio, (int)calibrated, saved ? "saved" : "RAM only");
+    displaySuccess(resultBuf, true);
+}
+
 static bool gpsPinsSafeToOpen() {
     int rx = bruceConfigPins.gps_bus.rx;
     int tx = bruceConfigPins.gps_bus.tx;
@@ -3611,7 +3758,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                         ssid.c_str(),
                         wifiAuthShort(auth),
                         (int8_t)WiFi.RSSI(i),
-                        -45,
+                        radar_metrics::kNoRefRssiDb,
                         (uint8_t)WiFi.channel(i),
                         auth
                     );
@@ -4345,6 +4492,7 @@ void radar_locate_setup() {
         return;
     }
     s_radarCtx = &ctx;
+    loadRadarCalibration(ctx);
 
     bool timeSliced = !psramFound();
     bool wifiAvailable = (WiFi.getMode() != WIFI_MODE_NULL);
@@ -4419,7 +4567,7 @@ void radar_locate_setup() {
                 ssid.c_str(),
                 wifiAuthShort(auth),
                 (int8_t)WiFi.RSSI(i),
-                -45,
+                radar_metrics::kNoRefRssiDb,
                 (uint8_t)WiFi.channel(i),
                 auth
             );
