@@ -2,6 +2,7 @@
 #include "radar.h"
 #include "radar_follow.h"
 #include "radar_metrics.h"
+#include "radar_remoteid.h"
 
 #include "core/display.h"
 #if __has_include("core/i18n.h")
@@ -516,7 +517,8 @@ static void drawCategoryGlyph(int x, int y, RadarCategory cat, uint16_t col, uin
 
 static void classifyBleDevice(
     const NimBLEAdvertisedDevice *dev, const uint8_t mac[6], const std::string &nm, RadarCategory &cat,
-    uint8_t &flags, char *subtypeBuf, size_t subtypeSz, int8_t &ref1m
+    uint8_t &flags, char *subtypeBuf, size_t subtypeSz, int8_t &ref1m,
+    radar_remoteid::Info &ridOut
 ) {
     cat = RadarCategory::BLE_GENERIC;
     flags = 0;
@@ -676,6 +678,21 @@ static void classifyBleDevice(
     for (uint8_t i = 0; i < svcCnt && i < 4; ++i) checkUuid(dev->getServiceUUID(i));
     uint8_t sdCnt = dev->getServiceDataCount();
     for (uint8_t i = 0; i < sdCnt && i < 4; ++i) checkUuid(dev->getServiceDataUUID(i));
+
+    // ASTM F3411 Remote ID is carried in BLE service data under the 16-bit
+    // UUID 0xFFFA. A decodable frame means the emitter is an identified UAV.
+    if (dev->haveServiceData()) {
+        const std::string ridServiceData = dev->getServiceData(NimBLEUUID((uint16_t)0xFFFA));
+        if (!ridServiceData.empty()) {
+            radar_remoteid::decodeServiceData(
+                reinterpret_cast<const uint8_t *>(ridServiceData.data()), ridServiceData.size(), ridOut
+            );
+            if (ridOut.valid) {
+                flags |= RFLAG_DRONE;
+                if (!subtypeBuf[0]) strncpy(subtypeBuf, "RID", subtypeSz - 1);
+            }
+        }
+    }
 
     if (cat == RadarCategory::BLE_GENERIC && dev->haveAppearance()) {
         uint16_t group = dev->getAppearance() >> 6;
@@ -882,7 +899,8 @@ static bool followNoteLocked(
 
 static void radarUpsertTarget(
     RadarContext *ctx, RadarTargetType type, RadarCategory cat, uint8_t flags, const uint8_t mac[6],
-    const char *name, const char *subtype, int8_t rssi, int8_t ref1m, uint8_t channel, uint8_t authMode
+    const char *name, const char *subtype, int8_t rssi, int8_t ref1m, uint8_t channel, uint8_t authMode,
+    const radar_remoteid::Info *rid = nullptr
 ) {
     if (!ctx || !ctx->targets) return;
     uint32_t now = millis();
@@ -988,6 +1006,59 @@ static void radarUpsertTarget(
         slot.flags |= RFLAG_STALKER;
     }
 
+    // Remote ID: a decoded WGS84 fix is strictly better than the RSSI slot plot.
+    // When our own position is known, convert the reported position into local
+    // metres and treat it as a true fix (same plotting path as a triangulation).
+    if (rid != nullptr && rid->valid) {
+        slot.hasRid = true;
+        slot.ridUaType = rid->uaType;
+        slot.ridHasOperator = rid->hasSystem;
+        slot.ridAltM = rid->altitudeM;
+        slot.ridHeadingDeg = rid->headingDeg;
+        slot.ridSpeedMps = rid->speedMps;
+        if (rid->hasBasicId && rid->uasId[0]) {
+            strncpy(slot.ridUasId, rid->uasId, sizeof(slot.ridUasId) - 1);
+            slot.ridUasId[sizeof(slot.ridUasId) - 1] = '\0';
+        }
+        if (rid->hasSystem) {
+            slot.ridOpLat = rid->operatorLat;
+            slot.ridOpLon = rid->operatorLon;
+        }
+        slot.flags |= RFLAG_DRONE;
+
+        double ownLat = 0.0, ownLon = 0.0;
+        bool ownKnown = false;
+        if (ctx->gpsFix) {
+            ownLat = ctx->gpsLat;
+            ownLon = ctx->gpsLon;
+            ownKnown = true;
+        } else if (bruceLocation.hasLocation()) {
+            ownLat = bruceLocation.lat();
+            ownLon = bruceLocation.lon();
+            ownKnown = true;
+        }
+        if (rid->hasLocation) {
+            slot.ridLat = rid->lat;
+            slot.ridLon = rid->lon;
+            if (ownKnown) {
+                const double northM = (rid->lat - ownLat) * 111320.0;
+                const double eastM =
+                    (rid->lon - ownLon) * 111320.0 * cos(ownLat * (RADAR_PI / 180.0));
+                const float geometricDist = (float)sqrt(northM * northM + eastM * eastM);
+                if (!newContact && prevSeenMs != 0 && prevDistM > 0.0f) {
+                    const float dtSec = (float)(now - prevSeenMs) / 1000.0f;
+                    const float rawRate = radar_metrics::closureRateMps(prevDistM, geometricDist, dtSec);
+                    slot.closureMps = radar_metrics::filterClosureMps(slot.closureMps, rawRate);
+                }
+                slot.relX = (float)eastM;
+                slot.relY = (float)northM;
+                slot.hasTriangulated = true;
+                slot.distM = geometricDist;
+                slot.distSigmaM = 5.0f; // consumer GPS class fix from the broadcaster
+            }
+        }
+    }
+
     // Armed perimeter: latch an entry so one hovering contact cannot retrigger the
     // siren every sweep, and release it only once it is clearly outside again.
     if (ctx->perimeterM > 0.0f && slot.distM <= ctx->perimeterM) {
@@ -1047,7 +1118,8 @@ static void radarUpsertTarget(
     const uint8_t loggedFollowPlaces = slot.followPlaces;
     char logLabel[22] = {0};
     if (newlyLogged || breach || logAcquire) {
-        if (slot.name[0]) strncpy(logLabel, slot.name, sizeof(logLabel) - 1);
+        if (slot.ridUasId[0]) strncpy(logLabel, slot.ridUasId, sizeof(logLabel) - 1);
+        else if (slot.name[0]) strncpy(logLabel, slot.name, sizeof(logLabel) - 1);
         else if (slot.subtype[0]) strncpy(logLabel, slot.subtype, sizeof(logLabel) - 1);
         else if (oui) strncpy(logLabel, oui, sizeof(logLabel) - 1);
         else snprintf(logLabel, sizeof(logLabel), "%02X:%02X:%02X", mac[3], mac[4], mac[5]);
@@ -1070,7 +1142,11 @@ static void radarUpsertTarget(
     if (newlyLogged) {
         char evBuf[32];
         if (newlyLogged & RFLAG_DRONE) {
-            snprintf(evBuf, sizeof(evBuf), "UAV: %.22s", logLabel);
+            if (loggedHasRid && loggedAltM > 0.5f) {
+                snprintf(evBuf, sizeof(evBuf), "UAV-RID %.12s %.0fm", logLabel, loggedAltM);
+            } else {
+                snprintf(evBuf, sizeof(evBuf), "UAV: %.22s", logLabel);
+            }
             radarLogEvent(*ctx, TFT_ORANGE, evBuf);
         } else if (newlyLogged & RFLAG_HACK_DEV) {
             snprintf(evBuf, sizeof(evBuf), "RF-TOOL: %.18s", logLabel);
@@ -1147,7 +1223,8 @@ class RadarBleCallbacks : public NimBLEScanCallbacks {
         uint8_t flags = 0;
         char subtype[14] = {0};
         int8_t ref1m = -59;
-        classifyBleDevice(dev, mac, nm, cat, flags, subtype, sizeof(subtype), ref1m);
+        radar_remoteid::Info rid;
+        classifyBleDevice(dev, mac, nm, cat, flags, subtype, sizeof(subtype), ref1m, rid);
 
         radarUpsertTarget(
             s_radarCtx,
@@ -1160,7 +1237,8 @@ class RadarBleCallbacks : public NimBLEScanCallbacks {
             (int8_t)dev->getRSSI(),
             ref1m,
             0,
-            0
+            0,
+            rid.valid ? &rid : nullptr
         );
     }
 };
