@@ -410,6 +410,83 @@ static void csiPickApAndStart() {
 
 } // namespace
 
+/*
+ * Tactical-radar presence window. Shares the CSI callbacks and tracker with the
+ * standalone menu, but the radar owns the radio during the window: it stops its
+ * own scans first, calls begin/poll/end, and resumes afterwards. Keeping the
+ * window explicit avoids two scanners fighting over promiscuous mode.
+ */
+bool csi_presence_begin(uint8_t channel, const uint8_t bssid[6]) {
+    if (s_csi != nullptr) return false;
+    if (!radioHasMemForWifi(false)) return false;
+
+    CsiRuntime *rt = static_cast<CsiRuntime *>(calloc(1, sizeof(CsiRuntime)));
+    if (!rt) return false;
+
+    rt->mux = portMUX_INITIALIZER_UNLOCKED;
+    rt->tracker.reset();
+    rt->tracker.sensitivity = s_csiSens;
+    rt->filterBssid = (bssid != nullptr);
+    if (bssid) std::memcpy(rt->targetBssid, bssid, 6);
+    rt->channel = (channel >= 1 && channel <= 13) ? channel : 1;
+    rt->lastRssi = -90;
+    s_csi = rt;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(rt->channel, WIFI_SECOND_CHAN_NONE);
+
+#if defined(NEZHA_NATIVE_CSI)
+    wifi_csi_config_t cfg = {};
+    cfg.lltf_en = true;
+    cfg.htltf_en = true;
+    cfg.stbc_htltf2_en = true;
+    cfg.ltf_merge_en = true;
+    cfg.channel_filter_en = true;
+    cfg.manu_scale = false;
+    cfg.shift = false;
+    if (esp_wifi_set_csi_config(&cfg) == ESP_OK &&
+        esp_wifi_set_csi_rx_cb(csiRxCallback, rt) == ESP_OK && esp_wifi_set_csi(true) == ESP_OK) {
+        rt->usingNativeCsi = true;
+    }
+#endif
+
+    if (!rt->usingNativeCsi) {
+        wifi_promiscuous_filter_t filt = {
+            .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA
+        };
+        esp_wifi_set_promiscuous_filter(&filt);
+        esp_wifi_set_promiscuous_rx_cb(csiPromiscFallbackCb);
+    }
+    return true;
+}
+
+void csi_presence_poll(CsiPresenceSnapshot &out) {
+    CsiRuntime *rt = s_csi;
+    if (!rt) return;
+    portENTER_CRITICAL(&rt->mux);
+    out.state = static_cast<uint8_t>(rt->tracker.state);
+    out.score = rt->tracker.motionScore;
+    out.frames = rt->rxSinceTick;
+    portEXIT_CRITICAL(&rt->mux);
+    out.rssi = rt->lastRssi;
+    out.nativeCsi = rt->usingNativeCsi;
+}
+
+void csi_presence_end() {
+    CsiRuntime *rt = s_csi;
+    if (!rt) return;
+#if defined(NEZHA_NATIVE_CSI)
+    esp_wifi_set_csi(false);
+    esp_wifi_set_csi_rx_cb(nullptr, nullptr);
+#endif
+    esp_wifi_set_promiscuous_rx_cb(nullptr);
+    esp_wifi_set_promiscuous(false);
+    s_csi = nullptr;
+    free(rt);
+}
+
 void csi_radar_menu() {
     returnToMenu = false;
     while (!returnToMenu) {

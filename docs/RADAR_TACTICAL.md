@@ -38,26 +38,24 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
 - The model is clamped to 0.25 m … 250 m, so a malformed or saturated RSSI can never produce an
   infinite range, a NaN, or a blip outside the dish.
 
-### Remote ID drones
+### Cross-session follower memory
 
-Drones that comply with **ASTM F3411 Remote ID** broadcast their identity, position
-and often their operator's position in BLE service data under UUID `0xFFFA`. The
-radar decodes those frames (`src/modules/others/radar_remoteid.h`) and:
+A tracker that follows the operator between places is invisible to any single
+session. The radar therefore keeps a small persisted record per identity
+(`/radar_followers.json`, SD first, LittleFS fallback): a salted hash of radio +
+MAC, a label, two coarse **~110 m place cells**, first/last sighting and a
+sighting count. Requirements for the `FOLL` flag:
 
-- raises the contact as a UAV alert with its 20-character UAS ID;
-- when the radar itself has a position (live GPS or a saved anchor), plots the
-  drone at its **true** relative position instead of a slot bearing, sets the
-  range from the reported WGS84 coordinates (±5 m, GPS class) and derives the
-  closing rate from consecutive fixes;
-- shows UAS type, baro/geo altitude, heading and speed in the device inspector,
-  logs `UAV-RID <id> <alt>m`, and appends `rid,rid_alt_m,rid_heading_deg,
-  rid_speed_mps,rid_uas_id,rid_op_lat,rid_op_lon` to the CSV.
+- a position for the radar itself (live GPS or a saved anchor) at both sightings,
+- the identity seen in **two distinct place cells**,
+- and, when a wall clock is available, at least ten minutes between the two
+  sightings (in-room jitter never leaves one cell, and a single visit is not
+  "following").
 
-Frames are validated before use: zeroed (`0,0`) positions, out-of-range
-coordinates, unknown protocol versions and truncated payloads are dropped, and a
-BLE service-data blob may carry several concatenated 25-byte messages. Remote ID
-message packs as used by Wi-Fi NAN/Beacon are not decoded — the BLE legacy
-transport sends single messages, which is what this scanner hears.
+Records expire after a week and are capped at 32 identities, so the file stays
+tiny. The flag raises the contact to the alert list, shows `FOLL`, logs
+`FOLLOW: <label> <places>p` and appends `follow_places,follow_sightings` to the
+CSV. The MAC is never stored in clear: only the hash and a short label.
 
 ### Range uncertainty
 
