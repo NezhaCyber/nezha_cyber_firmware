@@ -21,6 +21,8 @@ physically cannot measure — so an operator never mistakes a display convention
 | Range uncertainty (±1σ) | Propagated filtered RSSI spread | `12.4m~3` |
 | Range rate (closure) | Difference of consecutive ranges over elapsed time | signal-bar arrow, `Motion` row |
 | Alert signatures | SSID/BSSID/encryption/OUI/company-ID/manufacturer data analysis | tracker, UAV, RF tool, evil twin flags |
+| Remote ID fix | ASTM F3411 BLE service data (UUID `0xFFFA`) | `RID` row, true-position plot |
+| CSI presence | Wi-Fi CSI window (RSSI-variance fallback on SoCs without CSI) | `PRESENCE` / `MOTION!` HUD dot |
 | Perimeter state | Latched range comparison against the armed radius | `PERIM 10m`, `!4.2m`, `PERIM:` events |
 | Proximity state | Latched range comparison against the tracked contact's proximity radius | `NEAR` / `PROX` chip, proximity pips |
 | Bearing | **Only** after the triangulation wizard (three sampled positions) | `Brg 137 SE` |
@@ -38,6 +40,56 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
   Switching the model re-derives all cached ranges immediately.
 - The model is clamped to 0.25 m … 250 m, so a malformed or saturated RSSI can never produce an
   infinite range, a NaN, or a blip outside the dish.
+
+### One-point calibration
+
+The default reference RSSI (`-45 dBm` Wi-Fi, `-59 dBm` BLE) is only a guess for a
+generic device. **Radar menu → Calibrate @1m** fixes it: pick an emitter, hold the
+device exactly one metre away, press `SEL` and the sampled RSSI becomes the
+reference. An emitter that advertises its own reference (BLE TX power, iBeacon
+calibration) always keeps it; the operator calibration replaces the guessed
+default for everything else. The result is stored in `/radar_cal.json` (SD first,
+LittleFS fallback) and re-applied to every cached contact immediately, so the
+ranges and their ±1σ windows tighten without waiting for the next sweep.
+
+### Remote ID drones
+
+Drones that comply with **ASTM F3411 Remote ID** broadcast their identity, position
+and often their operator's position in BLE service data under UUID `0xFFFA`. The
+radar decodes those frames (`src/modules/others/radar_remoteid.h`) and:
+
+- raises the contact as a UAV alert with its 20-character UAS ID;
+- when the radar itself has a position (live GPS or a saved anchor), plots the
+  drone at its **true** relative position instead of a slot bearing, sets the
+  range from the reported WGS84 coordinates (±5 m, GPS class) and derives the
+  closing rate from consecutive fixes;
+- shows UAS type, baro/geo altitude, heading and speed in the device inspector,
+  logs `UAV-RID <id> <alt>m`, and appends `rid,rid_alt_m,rid_heading_deg,
+  rid_speed_mps,rid_uas_id,rid_op_lat,rid_op_lon` to the CSV.
+
+Frames are validated before use: zeroed (`0,0`) positions, out-of-range
+coordinates, unknown protocol versions and truncated payloads are dropped, and a
+BLE service-data blob may carry several concatenated 25-byte messages. Remote ID
+message packs as used by Wi-Fi NAN/Beacon are not decoded — the BLE legacy
+transport sends single messages, which is what this scanner hears.
+
+### CSI presence window
+
+RSSI scanning can only see devices that transmit; a person behind a wall is
+invisible unless they carry a radio. The firmware already ships a Wi-Fi **CSI**
+motion/presence engine (`src/modules/wifi/csi_radar.cc`), and the tactical radar
+now borrows it for a bounded window: **Radar menu → CSI Presence 8s** locks a
+chosen AP's channel, starts the CSI receiver (or the RSSI-variance fallback on
+SoCs without `CONFIG_ESP_WIFI_CSI_ENABLED`), shows the live `CALIB / STILL /
+PRESENCE / MOTION!` state with a 0–100 motion score, and stops automatically
+after eight seconds or on `ESC`.
+
+While the window is open the tactical sweep is paused — one radio cannot be in
+promiscuous CSI mode and hopping BLE/Wi-Fi sweeps at the same time. The verdict
+is logged as `CSI MOTION|PRESENCE <rssi>dBm`, announced with one chirp, and kept
+as a coloured dot next to the HUD header for 15 seconds. This detects *movement
+and presence*, not identity or distance: it is explicitly a complementary
+sensor for radio-silent humans, not a replacement for the RSSI ranging model.
 
 ### Cross-session follower memory
 
@@ -156,7 +208,7 @@ operator.
 | :--- | :--- |
 | `UP / DOWN` (or trackball) | Select a contact / step the threat list |
 | `LEFT / RIGHT` | Cycle the view (Scope → Table → Fox-Hunt → Threat console) |
-| `SEL` | Radar menu (inspect, lock, zoom, filter, perimeter, proximity radius, propagation model, CSV export) |
+| `SEL` | Radar menu (inspect, lock, calibrate @1m, CSI presence, zoom, filter, perimeter, proximity radius, propagation model, CSV export) |
 | Touch | Softkey bar on ≥240×180 panels; tap a blip to focus, tap again to lock |
 | `V` `Z` `F` `L` | View / zoom / radio filter / lock |
 | `N` `G` `B` `O` | Noise filter / Geiger audio / radar beep / proximity radius |
@@ -172,12 +224,17 @@ contact:
 
 ```
 ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,
-rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss
+rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss,
+follow_places,follow_sightings,rid,rid_alt_m,rid_heading_deg,rid_speed_mps,
+rid_uas_id,rid_op_lat,rid_op_lon
 ```
 
 `sigma_m` is the ±1σ range error, `closure_mps` the smoothed range rate, `priority` the 0–3 grade,
-`in_perimeter` the latch state at export time, and `path_loss` the propagation model label. The
-first 19 columns are unchanged from earlier firmware, so existing log consumers keep working.
+`in_perimeter` the latch state at export time, and `path_loss` the propagation model label.
+`follow_places` / `follow_sightings` are the persisted cross-session counts, and `rid` is `1` when
+the contact broadcast an ASTM F3411 Remote ID fix, followed by its altitude, heading, speed, UAS ID
+and operator coordinates (empty/zero when the frame did not carry them). The first 19 columns are
+unchanged from earlier firmware, so existing log consumers keep working.
 
 ---
 

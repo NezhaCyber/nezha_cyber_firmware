@@ -208,6 +208,19 @@ struct RadarTarget {
     // Cross-session memory: how many coarse places this identity was seen in.
     uint8_t followPlaces = 0;
     uint16_t followSightings = 0;
+    // ASTM F3411 Remote ID: drones that broadcast their own WGS84 position (and
+    // often the operator position) plot at a true fix instead of a slot bearing.
+    bool hasRid = false;
+    bool ridHasOperator = false;
+    uint8_t ridUaType = 0;
+    char ridUasId[21] = {0};
+    double ridLat = 0.0;
+    double ridLon = 0.0;
+    double ridOpLat = 0.0;
+    double ridOpLon = 0.0;
+    float ridAltM = 0.0f;
+    float ridHeadingDeg = 0.0f;
+    float ridSpeedMps = 0.0f;
     // Phosphor trail: RADAR_TRAIL_LEN coarse (angle, range) points, 8 bytes each.
     uint8_t trailLen = 0;
     uint8_t trailAngle[RADAR_TRAIL_LEN] = {0};
@@ -245,6 +258,14 @@ struct RadarContext {
     radar_metrics::Propagation propagation = radar_metrics::Propagation::SUBURBAN;
     float perimeterM = 0.0f;  // Armed alert radius (0 = disarmed, 5/10/15 m cycled)
     uint32_t breachSeq = 0;   // Incremented on every new perimeter entry -> alarm burst
+    // Operator one-point calibration: RSSI measured at exactly 1 m per radio.
+    // 0 = unset, in which case the per-radio default in radar_metrics.h is used.
+    int8_t calWifiRefDb = radar_metrics::kNoRefRssiDb;
+    int8_t calBleRefDb = radar_metrics::kNoRefRssiDb;
+    // Last CSI presence verdict (0 none, 1 still, 2 presence, 3 motion) and when it
+    // was measured, so the HUD keeps showing it briefly after the window closes.
+    uint8_t csiLastState = 0;
+    uint32_t csiLastMs = 0;
     // Cross-session follower memory is only maintained by the full radar loop.
     bool followMemory = false;
     uint32_t startMs = 0;
@@ -1127,6 +1148,8 @@ static void radarUpsertTarget(
     const bool logAcquire = newContact && newlyLogged == 0 && slot.priority >= 2;
     const float loggedDistM = slot.distM;
     const uint8_t loggedFollowPlaces = slot.followPlaces;
+    const bool loggedHasRid = slot.hasRid;
+    const float loggedAltM = slot.ridAltM;
     char logLabel[22] = {0};
     if (newlyLogged || breach || logAcquire) {
         if (slot.ridUasId[0]) strncpy(logLabel, slot.ridUasId, sizeof(logLabel) - 1);
@@ -2734,6 +2757,25 @@ static void showDeviceInspector(
     else if (t.flags & RFLAG_TRACKER) seenVal += "  [TRACKER!]";
     drawKV("Intel", seenVal, (t.flags ? TFT_RED : TFT_CYAN));
 
+    if (t.hasRid) {
+        char ridBuf[56];
+        snprintf(
+            ridBuf,
+            sizeof(ridBuf),
+            "%s UA%u alt%.0fm hdg%.0f spd%.0fm/s",
+            t.ridUasId[0] ? t.ridUasId : "unknown",
+            (unsigned)t.ridUaType,
+            t.ridAltM,
+            t.ridHeadingDeg,
+            t.ridSpeedMps
+        );
+        drawKV("RID", String(ridBuf), TFT_CYAN);
+        if (t.ridHasOperator) {
+            snprintf(ridBuf, sizeof(ridBuf), "%.5f,%.5f", t.ridOpLat, t.ridOpLon);
+            drawKV("Operator", String(ridBuf), TFT_ORANGE);
+        }
+    }
+
     if (t.followPlaces > 0) {
         char placesBuf[40];
         snprintf(
@@ -2841,9 +2883,12 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarCont
         displayError("Cannot write file", true);
         return;
     }
-    f.println("ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,"
-              "rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss,"
-              "follow_places,follow_sightings");
+    f.println(
+        "ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,"
+        "rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss,"
+        "follow_places,follow_sightings,rid,rid_alt_m,rid_heading_deg,rid_speed_mps,"
+        "rid_uas_id,rid_op_lat,rid_op_lon"
+    );
     uint32_t now = millis();
     for (const auto &t : list) {
         const char *oui = lookupOuiVendor(t.mac);
@@ -2852,7 +2897,7 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarCont
         if (!t.hasGps) bruceLocation.estimateTargetGps(t.relX, t.relY, outLat, outLon);
         f.printf(
             "%lu,%s,%s,%s,%s,\"%s\",%s,%s,%u,%d,%d,%.2f,%u,%lu,0x%02X,%.2f,%.2f,%.6f,%.6f,"
-            "%.2f,%.2f,%u,%u,%s,%u,%u\n",
+            "%.2f,%.2f,%u,%u,%s,%u,%u,%u,%.0f,%.0f,%.0f,\"%s\",%.6f,%.6f\n",
             (unsigned long)t.lastSeenMs,
             t.type == RadarTargetType::WIFI ? "WIFI" : "BLE",
             categoryName(t.category),
@@ -2878,7 +2923,14 @@ static void exportRadarCsv(const std::vector<RadarTarget> &list, const RadarCont
             t.insidePerimeter ? 1 : 0,
             radar_metrics::propagationLabel(ctx.propagation),
             (unsigned)t.followPlaces,
-            (unsigned)t.followSightings
+            (unsigned)t.followSightings,
+            t.hasRid ? 1u : 0u,
+            t.ridAltM,
+            t.ridHeadingDeg,
+            t.ridSpeedMps,
+            t.ridUasId,
+            t.ridOpLat,
+            t.ridOpLon
         );
     }
     f.close();
@@ -3139,12 +3191,6 @@ constexpr const char *RADAR_CAL_PATH = "/radar_cal.json";
 constexpr int8_t RADAR_CAL_MIN_DB = -90;
 constexpr int8_t RADAR_CAL_MAX_DB = -30;
 
-static FS *radarStateFs() {
-    if (setupSdCard()) return &SD;
-    if (checkLittleFsSize()) return &LittleFS;
-    return nullptr;
-}
-
 static void loadRadarCalibration(RadarContext &ctx) {
     FS *fs = radarStateFs();
     if (!fs) return;
@@ -3314,6 +3360,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
     s_radarCtx = &ctx;
     ctx.followMemory = true;
     loadFollowMemory();
+    loadRadarCalibration(ctx);
 
     RadarTouchZoneGuard touchGuard;
     bruceLocation.ensureLoaded();
@@ -4243,6 +4290,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                 ACT_INSPECT,
                 ACT_FOXHUNT,
                 ACT_TRIANGULATE,
+                ACT_CALIBRATE,
                 ACT_CSI_PRESENCE,
                 ACT_AUTOLOCK,
                 ACT_UNLOCK,
@@ -4273,6 +4321,20 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             menuOpts.push_back({"Inspect Target", [&]() { act = ACT_INSPECT; }});
             menuOpts.push_back({"Fox-Hunt / Geiger", [&]() { act = ACT_FOXHUNT; }});
             menuOpts.push_back({"Locate / Triangulate", [&]() { act = ACT_TRIANGULATE; }});
+            char calMenuBuf[40];
+            if (ctx.calWifiRefDb != radar_metrics::kNoRefRssiDb ||
+                ctx.calBleRefDb != radar_metrics::kNoRefRssiDb) {
+                snprintf(
+                    calMenuBuf,
+                    sizeof(calMenuBuf),
+                    "Cal: W%ddBm B%ddBm",
+                    (int)ctx.calWifiRefDb,
+                    (int)ctx.calBleRefDb
+                );
+            } else {
+                snprintf(calMenuBuf, sizeof(calMenuBuf), "Calibrate @1m");
+            }
+            menuOpts.push_back({String(calMenuBuf), [&]() { act = ACT_CALIBRATE; }});
             menuOpts.push_back({"CSI Presence 8s", [&]() { act = ACT_CSI_PRESENCE; }});
             if (ctx.hasLocked) {
                 menuOpts.push_back({"Unlock Target", [&]() { act = ACT_UNLOCK; }});
@@ -4358,6 +4420,11 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                         runTriangulateWizard(ctx, chosen, timeSliced, wifiAvailable, bleAvailable, radarScan);
                         if (bruceLocation.hasLocation()) bruceLocation.save();
                     }
+                    break;
+                }
+                case ACT_CALIBRATE: {
+                    std::vector<RadarTarget> allNow = snapshotTargets(ctx, mode, true);
+                    runCalibrationWizard(ctx, allNow, timeSliced, wifiAvailable, bleAvailable, radarScan);
                     break;
                 }
                 case ACT_CSI_PRESENCE: {

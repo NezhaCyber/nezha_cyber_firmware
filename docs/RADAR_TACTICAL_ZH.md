@@ -21,6 +21,8 @@
 | 距离误差（±1σ） | 滤波后的 RSSI 抖动传播 | `12.4m~3` |
 | 距离变化率（逼近速度） | 相邻两次测距差除以时间差 | 信号条箭头、`Motion` 行 |
 | 告警特征 | SSID/BSSID/加密/OUI/公司 ID/厂商数据分析 | 追踪器、无人机、渗透工具、孪生热点标记 |
+| Remote ID 定位 | ASTM F3411 BLE 服务数据（UUID `0xFFFA`） | `RID` 详情行、真实位置绘制 |
+| CSI 存在 | Wi-Fi CSI 窗口（不支持 CSI 的芯片退化为 RSSI 方差） | HUD 上的 `PRESENCE` / `MOTION!` 圆点 |
 | 周界状态 | 与已布防半径比较后的锁存结果 | `PERIM 10m`、`!4.2m`、`PERIM:` 事件 |
 | 接近状态 | 与已锁定目标的接近提示半径比较后的锁存结果 | `NEAR` / `PROX` 状态块、接近提示音 |
 | 方位角 | **仅**在三点定位向导完成后 | `Brg 137 SE` |
@@ -38,6 +40,44 @@ d = 10 ^ ((refRssi1m - rssi) / (10 · n))
   切换模型会立即重算所有目标的缓存距离。
 - 模型被限制在 0.25 m … 250 m，因此异常或饱和的 RSSI 不会产生无限距离、NaN，
   也不会把光点绘制到圆盘之外。
+
+### 单点标定
+
+默认参考 RSSI（Wi-Fi `-45 dBm`、BLE `-59 dBm`）只是通用设备的估计值。
+**雷达菜单 → Calibrate @1m** 可修正：选择目标，把设备保持在目标正前方 1 米处，
+按 `SEL` 采样，采样到的 RSSI 即成为参考值。目标自身广播的参考值（BLE TX 功率、
+iBeacon 标定值）始终优先，操作者标定只替换猜测的默认值。结果保存在
+`/radar_cal.json`（优先 SD，回退 LittleFS），并立即对所有缓存目标重新计算，
+无需等待下一轮扫描即可收紧距离与 ±1σ 误差窗。
+
+### Remote ID 无人机
+
+符合 **ASTM F3411 Remote ID** 的无人机通过 BLE 服务数据（UUID `0xFFFA`）广播自身身份、
+位置，通常还包括操作者位置。雷达解码这些帧（`src/modules/others/radar_remoteid.h`）并：
+
+- 以无人机告警等级上报，并显示 20 字符 UAS ID；
+- 当雷达自身有位置（实时 GPS 或已保存锚点）时，按 **真实** 相对位置绘制（而不是槽位方位），
+  距离改用上报的 WGS84 坐标计算（±5 m，GPS 级），并由连续定位差值推导逼近速率；
+- 在设备详情中显示 UAS 类型、气压/地理高度、航向与速度，记录
+  `UAV-RID <id> <alt>m` 事件，并在 CSV 中追加
+  `rid,rid_alt_m,rid_heading_deg,rid_speed_mps,rid_uas_id,rid_op_lat,rid_op_lon`。
+
+所有帧在使用前都会校验：`(0,0)`、越界坐标、未知协议版本与截断载荷都会被丢弃；
+服务数据可以包含多条拼接的 25 字节消息。Wi-Fi NAN/Beacon 使用的消息包不在此解码范围内
+（BLE 传统广播逐条发送单条消息）。
+
+### CSI 存在检测窗口
+
+RSSI 扫描只能看到会发射信号的设备；墙后的人不带射频就无法被发现。固件本身已包含
+Wi-Fi **CSI** 运动/存在检测引擎（`src/modules/wifi/csi_radar.cc`），战术雷达现在以
+限时窗口借用它：**雷达菜单 → CSI Presence 8s** 会锁定所选 AP 的信道，启动 CSI 接收
+（在不支持 `CONFIG_ESP_WIFI_CSI_ENABLED` 的芯片上退化为 RSSI 方差），实时显示
+`CALIB / STILL / PRESENCE / MOTION!` 状态与 0–100 运动评分，8 秒或按 `ESC` 自动结束。
+
+窗口打开期间战术扫描暂停——同一射频无法同时处于 CSI 混杂模式又进行 BLE/Wi-Fi 跳频扫描。
+结果会记录为 `CSI MOTION|PRESENCE <rssi>dBm`，鸣叫一次，并在 HUD 标题旁保留 15 秒的
+彩色圆点。该功能只检测**运动与存在**，不提供身份或距离：它是面向无射频人员检测的
+补充传感器，而不是 RSSI 测距模型的替代品。
 
 ### 跨会话尾随记忆
 
@@ -140,7 +180,7 @@ MAC 不以明文保存，只保留哈希与短标签。
 | :--- | :--- |
 | `UP / DOWN`（或滚球） | 选择目标 / 在威胁列表中移动 |
 | `LEFT / RIGHT` | 切换视图（圆盘 → 列表 → 追踪 → 威胁控制台） |
-| `SEL` | 雷达菜单（查看详情、锁定、变焦、过滤、周界、接近提示半径、传播模型、导出 CSV） |
+| `SEL` | 雷达菜单（查看详情、锁定、1 米标定、CSI 存在检测、变焦、过滤、周界、接近提示半径、传播模型、导出 CSV） |
 | 触摸 | ≥240×180 面板显示软键栏；点击光点选中，再次点击锁定 |
 | `V` `Z` `F` `L` | 视图 / 变焦 / 射频过滤 / 锁定 |
 | `N` `G` `B` `O` | 噪声过滤 / 盖革音频 / 雷达提示音 / 接近提示半径 |
@@ -155,12 +195,16 @@ MAC 不以明文保存，只保留哈希与短标签。
 
 ```
 ms,radio,category,subtype,vendor,name,mac,auth,ch,rssi,peak_rssi,dist_m,pkts,dwell_s,flags,
-rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss
+rel_x,rel_y,lat,lon,sigma_m,closure_mps,priority,in_perimeter,path_loss,
+follow_places,follow_sightings,rid,rid_alt_m,rid_heading_deg,rid_speed_mps,
+rid_uas_id,rid_op_lat,rid_op_lon
 ```
 
 其中 `sigma_m` 为 ±1σ 距离误差，`closure_mps` 为平滑后的距离变化率，`priority` 为 0–3 等级，
 `in_perimeter` 为导出时的周界锁存状态，`path_loss` 为传播模型标签。
-前 19 列与旧版固件完全一致，既有日志消费脚本无需修改。
+`follow_places` / `follow_sightings` 为跨会话尾随计数；`rid` 为 `1` 表示该目标广播了
+ASTM F3411 Remote ID 定位，随后是高度、航向、速度、UAS ID 与操作者坐标
+（帧中未携带时为空/0）。前 19 列与旧版固件完全一致，既有日志消费脚本无需修改。
 
 ---
 
