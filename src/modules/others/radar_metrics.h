@@ -43,6 +43,14 @@ constexpr float kClosingAlertMaxM = 15.0f;
 // contact hovering on the ring cannot retrigger the siren every frame.
 constexpr float kPerimeterHysteresis = 1.15f;
 
+// Tracked-contact proximity ping: a slow pip on the ring that tightens to a
+// fast alarm at zero range. The audio backend needs >= 150 ms between pips.
+constexpr float kProximityHysteresis = 1.30f;
+constexpr uint32_t kProximityMaxBeepMs = 900;
+constexpr uint32_t kProximityMinBeepMs = 150;
+constexpr uint32_t kProximityFarToneHz = 1400;
+constexpr uint32_t kProximityNearToneHz = 2000;
+
 enum class Propagation : uint8_t {
     OPEN = 0,     // open ground, line of sight
     SUBURBAN = 1, // furnished rooms, gypsum and wood walls
@@ -151,6 +159,27 @@ inline Priority gradeContact(bool alerted, bool insidePerimeter, float rangeM, f
     if (closingAlert && rangeM <= kCloseContactM) ++grade;
     if (grade > 3) grade = 3;
     return static_cast<Priority>(grade);
+}
+
+/*
+ * Proximity ping cadence for a tracked contact. A disabled ring (radius <= 0)
+ * or a contact outside the radius returns 0, which the caller treats as
+ * "stay silent"; inside, the interval tightens linearly from a slow edge pip to
+ * a fast close-range alarm so walking onto the contact is audible.
+ */
+inline uint32_t proximityBeepIntervalMs(float rangeM, float radiusM) {
+    if (!(radiusM > 0.0f) || isnan(rangeM) || rangeM > radiusM) return 0;
+    const float norm = clampf(rangeM / radiusM, 0.0f, 1.0f);
+    const float span = (float)(kProximityMaxBeepMs - kProximityMinBeepMs);
+    return kProximityMinBeepMs + (uint32_t)(norm * span + 0.5f);
+}
+
+// Ping pitch rises with proximity so the audible cadence and pitch agree.
+inline uint32_t proximityBeepToneHz(float rangeM, float radiusM) {
+    if (!(radiusM > 0.0f) || isnan(rangeM)) return kProximityFarToneHz;
+    const float norm = clampf(rangeM / radiusM, 0.0f, 1.0f);
+    const float span = (float)(kProximityNearToneHz - kProximityFarToneHz);
+    return kProximityFarToneHz + (uint32_t)((1.0f - norm) * span + 0.5f);
 }
 
 inline const char *priorityLabel(Priority p) {

@@ -66,6 +66,10 @@ constexpr uint32_t RADAR_ALARM_BURST_MS = 1600;
 constexpr uint32_t RADAR_ALARM_PIP_MS = 210;
 // A contact whose last measurement is older than this no longer reports a range rate.
 constexpr uint32_t RADAR_RATE_HOLD_MS = 2500;
+// A tracked contact must have been re-measured inside this window before the
+// proximity ping trusts its range; otherwise a lost emitter would keep beeping
+// on a frozen distance.
+constexpr uint32_t RADAR_PROX_STALE_MS = 6000;
 // Blips crossed by the sweep beam within this arc render at full phosphor brightness.
 constexpr float RADAR_SWEEP_PAINT_RAD = 0.20f;
 
@@ -228,6 +232,7 @@ struct RadarContext {
     bool showLabels = true;
     bool noiseFilter = true; // Suppress unnamed weak (< -80 dBm) generic BLE background noise
     bool geigerAudio = false;
+    float proximityM = 5.0f; // Armed proximity ping radius for the tracked contact (0 = off)
     float rangeMaxM = 30.0f; // Real scope distance filter & zoom: 10m / 30m / 60m
     radar_metrics::Propagation propagation = radar_metrics::Propagation::SUBURBAN;
     float perimeterM = 0.0f;  // Armed alert radius (0 = disarmed, 5/10/15 m cycled)
@@ -1507,11 +1512,13 @@ static ScopeHudMetrics drawRadarHud(
 
             // Right pill: LOCK or alert tag or channel/radio
             const char *alTag = alertBadgeShort(activeTarget->flags);
+            const bool proxNear =
+                isLockedCard && ctx.proximityM > 0.0f && activeTarget->distM <= ctx.proximityM;
             String pill;
             uint16_t pillCol = accent;
             if (isLockedCard) {
-                pill = "LOCK";
-                pillCol = COL_QIANKUN_GOLD;
+                pill = proxNear ? "NEAR" : "LOCK";
+                pillCol = proxNear ? TFT_RED : COL_QIANKUN_GOLD;
             } else if (alTag) {
                 pill = alTag;
                 pillCol = categoryColor(activeTarget->category, activeTarget->flags);
@@ -1887,10 +1894,26 @@ static void drawFoxHuntOrSpectrum(
         tft.setTextColor(COL_QIANKUN_GOLD, COL_HEADER_BG);
         tft.drawString(title.substring(0, max(8, (w - beepW - 8) / LW)), x + 4, y + 2, 1);
 
-        uint16_t beepBg = ctx.geigerAudio ? COL_TAC_GREEN : COL_PANEL_BG;
+        // Right chip mirrors the audible track feedback: Geiger ticks, else the
+        // proximity ping state of the locked contact, else muted.
+        const bool proxNear = (lt != nullptr) && ctx.proximityM > 0.0f && lt->distM <= ctx.proximityM;
+        const char *audioLbl = "MUTE";
+        uint16_t beepBg = COL_PANEL_BG;
+        bool audioOn = false;
+        if (ctx.geigerAudio) {
+            audioLbl = "BEEP";
+            beepBg = COL_TAC_GREEN;
+            audioOn = true;
+        } else if (proxNear) {
+            audioLbl = "NEAR";
+            beepBg = TFT_RED;
+            audioOn = true;
+        } else if (ctx.proximityM > 0.0f) {
+            audioLbl = "PROX";
+        }
         tft.fillRoundRect(x + w - beepW - 2, y + 1, beepW, LH + 2, 2, beepBg);
-        tft.setTextColor(ctx.geigerAudio ? uiTextOnAccentColor(beepBg) : muted, beepBg);
-        tft.drawCentreString(ctx.geigerAudio ? "BEEP" : "MUTE", x + w - beepW / 2 - 2, y + 2, 1);
+        tft.setTextColor(audioOn ? uiTextOnAccentColor(beepBg) : muted, beepBg);
+        tft.drawCentreString(audioLbl, x + w - beepW / 2 - 2, y + 2, 1);
 
         int curY = y + LH + 7;
         if (lt) {
@@ -3040,10 +3063,13 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
     uint32_t lastFoxSampleMs = 0;
     uint32_t lastLocSyncMs = 0;
     uint32_t lastContactBeepMs = 0;
+    uint32_t lastProxSampleMs = 0;
+    uint32_t lastProxBeepMs = 0;
     uint32_t lastBreachSeq = ctx.breachSeq;
     uint32_t alarmBurstUntilMs = 0;
     uint32_t lastAlarmPipMs = 0;
     size_t prevAlertCount = 0;
+    bool proxArmed = false;
     bool exitRadar = false;
     bool openMenuReq = false;
 
@@ -3107,6 +3133,17 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
         portENTER_CRITICAL(&ctx.mux);
         for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) ctx.targets[i].insidePerimeter = false;
         portEXIT_CRITICAL(&ctx.mux);
+        lastHudMs = 0;
+    };
+
+    // Tracked-contact proximity ping radius: OFF -> 2 m -> 5 m -> 10 m -> 20 m.
+    auto cycleProximity = [&]() {
+        if (ctx.proximityM <= 0.0f) ctx.proximityM = 2.0f;
+        else if (ctx.proximityM <= 2.0f) ctx.proximityM = 5.0f;
+        else if (ctx.proximityM <= 5.0f) ctx.proximityM = 10.0f;
+        else if (ctx.proximityM <= 10.0f) ctx.proximityM = 20.0f;
+        else ctx.proximityM = 0.0f;
+        proxArmed = false;
         lastHudMs = 0;
     };
 
@@ -3409,6 +3446,62 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             }
         }
 
+        // 4c) Proximity ping for the tracked contact: a slow pip at the armed
+        //     radius that tightens into a fast alarm as the operator walks onto
+        //     it. It yields to Geiger ticks and the perimeter burst so two tone
+        //     sources never fight over the speaker.
+        if (ctx.hasLocked && ctx.proximityM > 0.0f && !ctx.geigerAudio && alarmBurstUntilMs == 0 &&
+            bruceConfig.radarBeep && bruceConfig.soundEnabled && (now - lastProxSampleMs >= 100)) {
+            lastProxSampleMs = now;
+            bool lockedSeen = false;
+            float lockedDistM = 0.0f;
+            uint8_t lockedFlags = 0;
+            uint32_t lockedUpdatedMs = 0;
+            portENTER_CRITICAL(&ctx.mux);
+            for (size_t i = 0; i < RADAR_MAX_TARGETS; ++i) {
+                const RadarTarget &slot = ctx.targets[i];
+                if (slot.active && slot.type == ctx.lockedType && memcmp(slot.mac, ctx.lockedMac, 6) == 0) {
+                    lockedSeen = true;
+                    lockedDistM = slot.distM;
+                    lockedFlags = slot.flags;
+                    lockedUpdatedMs = slot.distUpdatedMs;
+                    break;
+                }
+            }
+            portEXIT_CRITICAL(&ctx.mux);
+
+            if (!lockedSeen || (now - lockedUpdatedMs) > RADAR_PROX_STALE_MS) {
+                proxArmed = false;
+            } else {
+                const uint32_t interval = radar_metrics::proximityBeepIntervalMs(lockedDistM, ctx.proximityM);
+                if (interval == 0) {
+                    if (lockedDistM > ctx.proximityM * radar_metrics::kProximityHysteresis) {
+                        proxArmed = false;
+                    } else if (proxArmed) {
+                        // Hold the latch through the hysteresis band without banking
+                        // pips, so ring-edge jitter cannot machine-gun the buzzer.
+                        lastProxBeepMs = now;
+                    }
+                } else {
+                    if (!proxArmed) {
+                        proxArmed = true;
+                        lastProxBeepMs = now - interval; // fresh approach pings at once
+                    }
+                    if (now - lastProxBeepMs >= interval) {
+                        lastProxBeepMs = now;
+                        // RF pentest hardware (Flipper Zero / Pwnagotchi / Hak5) gets
+                        // a distinguishable dual chirp instead of a single pip.
+                        const bool rfTool = (lockedFlags & RFLAG_HACK_DEV) != 0;
+                        radarEmitBeep(
+                            radar_metrics::proximityBeepToneHz(lockedDistM, ctx.proximityM),
+                            rfTool ? 120 : 55,
+                            rfTool ? 3 : 2
+                        );
+                    }
+                }
+            }
+        }
+
         // 5) Render active view + alert-only audible notification (no idle sweep spam)
         auto checkAlertBeep = [&](const std::vector<RadarTarget> &list) {
             size_t alerts = 0;
@@ -3605,6 +3698,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                     ctx.geigerAudio = !ctx.geigerAudio;
                     lastHudMs = 0;
                     break;
+                case 'o': cycleProximity(); break;
                 case 'b':
                     bruceConfig.setRadarBeep(!bruceConfig.radarBeep);
                     lastHudMs = 0;
@@ -3684,6 +3778,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                 ACT_UNLOCK,
                 ACT_GEIGER,
                 ACT_RADAR_BEEP,
+                ACT_PROXIMITY,
                 ACT_CYCLE_VIEW,
                 ACT_CYCLE_ZOOM,
                 ACT_CYCLE_FILTER,
@@ -3733,6 +3828,13 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
             menuOpts.push_back({ctx.showLabels ? "Labels: ON" : "Labels: OFF", [&]() { act = ACT_LABELS; }});
             menuOpts.push_back({bruceConfig.radarBeep ? "Radar Beep: ON" : "Radar Beep: OFF",
                                 [&]() { act = ACT_RADAR_BEEP; }});
+            char proxMenuBuf[24];
+            if (ctx.proximityM > 0.0f) {
+                snprintf(proxMenuBuf, sizeof(proxMenuBuf), "Proximity Beep: %.0fm", ctx.proximityM);
+            } else {
+                snprintf(proxMenuBuf, sizeof(proxMenuBuf), "Proximity Beep: OFF");
+            }
+            menuOpts.push_back({String(proxMenuBuf), [&]() { act = ACT_PROXIMITY; }});
             menuOpts.push_back({"Location State", [&]() { act = ACT_LOC_INFO; }});
             menuOpts.push_back({"Set GPS Anchor", [&]() { act = ACT_SET_GPS_ANCHOR; }});
             menuOpts.push_back({"Save Location State", [&]() { act = ACT_SAVE_LOC; }});
@@ -3799,6 +3901,7 @@ void radar_setup(RadarInitialMode initialMode, RadarInitialView initialView) {
                 case ACT_RADAR_BEEP:
                     bruceConfig.setRadarBeep(!bruceConfig.radarBeep);
                     break;
+                case ACT_PROXIMITY: cycleProximity(); break;
                 case ACT_CYCLE_VIEW:
                     view = static_cast<RadarView>(((int)view + 1) % 4);
                     break;

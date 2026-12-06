@@ -131,4 +131,40 @@ TEST_CASE(labels_and_model_cycle_are_exhaustive) {
     ASSERT_STREQ(propagationLabel(model), "Open");
 }
 
+TEST_CASE(proximity_beep_cadence_tightens_and_stays_silent_outside) {
+    // Disarmed ring, a contact outside it, and a NaN range must all stay silent.
+    ASSERT_EQ(proximityBeepIntervalMs(1.0f, 0.0f), 0u);
+    ASSERT_EQ(proximityBeepIntervalMs(6.0f, 5.0f), 0u);
+    ASSERT_EQ(proximityBeepIntervalMs(NAN, 5.0f), 0u);
+
+    // Slow edge pip at the ring, fastest alarm at zero range.
+    ASSERT_EQ(proximityBeepIntervalMs(5.0f, 5.0f), kProximityMaxBeepMs);
+    ASSERT_EQ(proximityBeepIntervalMs(0.0f, 5.0f), kProximityMinBeepMs);
+
+    // Monotonic tightening, always inside the backend-safe window.
+    uint32_t previous = kProximityMaxBeepMs;
+    for (float range = 4.5f; range >= 0.0f; range -= 0.5f) {
+        const uint32_t interval = proximityBeepIntervalMs(range, 5.0f);
+        ASSERT_TRUE(interval <= previous);
+        ASSERT_TRUE(interval >= kProximityMinBeepMs && interval <= kProximityMaxBeepMs);
+        previous = interval;
+    }
+}
+
+TEST_CASE(proximity_beep_tone_rises_with_proximity) {
+    ASSERT_EQ(proximityBeepToneHz(5.0f, 5.0f), kProximityFarToneHz);
+    ASSERT_EQ(proximityBeepToneHz(0.0f, 5.0f), kProximityNearToneHz);
+    // A disarmed ring or an unknown range falls back to the base tone.
+    ASSERT_EQ(proximityBeepToneHz(1.0f, 0.0f), kProximityFarToneHz);
+    ASSERT_EQ(proximityBeepToneHz(NAN, 5.0f), kProximityFarToneHz);
+
+    uint32_t previous = kProximityFarToneHz;
+    for (float range = 4.5f; range >= 0.0f; range -= 0.5f) {
+        const uint32_t tone = proximityBeepToneHz(range, 5.0f);
+        ASSERT_TRUE(tone >= previous);
+        ASSERT_TRUE(tone >= kProximityFarToneHz && tone <= kProximityNearToneHz);
+        previous = tone;
+    }
+}
+
 int main() { return nezha_test::runAll("Tactical Radar Measurement Math"); }
