@@ -22,6 +22,7 @@ physically cannot measure — so an operator never mistakes a display convention
 | Range rate (closure) | Difference of consecutive ranges over elapsed time | signal-bar arrow, `Motion` row |
 | Alert signatures | SSID/BSSID/encryption/OUI/company-ID/manufacturer data analysis | tracker, UAV, RF tool, evil twin flags |
 | Perimeter state | Latched range comparison against the armed radius | `PERIM 10m`, `!4.2m`, `PERIM:` events |
+| Proximity state | Latched range comparison against the tracked contact's proximity radius | `NEAR` / `PROX` chip, proximity pips |
 | Bearing | **Only** after the triangulation wizard (three sampled positions) | `Brg 137 SE` |
 
 ### Range model
@@ -109,7 +110,27 @@ operator.
 
 ---
 
-## 4. Display conventions
+## 4. Tracked-device proximity beep
+
+- Lock a contact (`L`, the menu's `Lock` / `Fox-Hunt / Geiger`, or a second blip tap) and the radar
+  pings while that contact's measured range stays inside the armed proximity radius.
+- The radius cycles `OFF → 2 m → 5 m → 10 m → 20 m` from the radar menu
+  (`Proximity Beep: 5m`) or with `O` on QWERTY keyboards. It starts armed at 5 m.
+- Cadence tightens with the measured range: a slow ~0.9 s pip on the ring up to a fast ~0.15 s
+  close-range alarm, while the pitch rises from 1.4 kHz to 2 kHz — so walking onto the contact is
+  audible without looking at the screen.
+- RF pentest hardware (Flipper Zero, Pwnagotchi, Hak5 / Marauder) is identified on the track and
+  gets a distinguishable dual chirp instead of a single pip.
+- The range is only trusted while the locked contact is still being re-measured (6 s freshness
+  window), so a lost emitter stops the pings instead of repeating a frozen distance. The 30 %
+  release hysteresis keeps a contact hovering on the radius from chattering.
+- The ping yields to the Geiger ticks (when enabled) and to the perimeter alarm burst, and it
+  respects the global `Radar Beep` and `Sound` settings. The Fox-Hunt header chip shows `NEAR`
+  (inside radius), `PROX` (armed, outside), `BEEP` (Geiger ticks) or `MUTE`.
+
+---
+
+## 5. Display conventions
 
 - **True-scale rings.** The plotted radius is linear in distance, like a real PPI. The two rings
   always sit at one third and two thirds of the selected range and are labelled with those true
@@ -129,22 +150,22 @@ operator.
 
 ---
 
-## 5. Operator controls
+## 6. Operator controls
 
 | Input | Action |
 | :--- | :--- |
 | `UP / DOWN` (or trackball) | Select a contact / step the threat list |
 | `LEFT / RIGHT` | Cycle the view (Scope → Table → Fox-Hunt → Threat console) |
-| `SEL` | Radar menu (inspect, lock, zoom, filter, perimeter, propagation model, CSV export) |
+| `SEL` | Radar menu (inspect, lock, zoom, filter, perimeter, proximity radius, propagation model, CSV export) |
 | Touch | Softkey bar on ≥240×180 panels; tap a blip to focus, tap again to lock |
 | `V` `Z` `F` `L` | View / zoom / radio filter / lock |
-| `N` `G` `B` | Noise filter / Geiger audio / radar beep |
+| `N` `G` `B` `O` | Noise filter / Geiger audio / radar beep / proximity radius |
 | `P` `M` | Perimeter radius / path-loss model |
 | `R` `Q` | Clear contacts / exit |
 
 ---
 
-## 6. CSV export
+## 7. CSV export
 
 `Export CSV` writes `/radar_log.csv` (SD first, LittleFS fallback) with one row per visible
 contact:
@@ -160,7 +181,7 @@ first 19 columns are unchanged from earlier firmware, so existing log consumers 
 
 ---
 
-## 7. Authorized use
+## 8. Authorized use
 
 The radar is a passive receiver: it never joins, associates, probes, deauthenticates, jams or
 transmits at the scanned emitters. Range, closure and priority are advisory estimates derived
