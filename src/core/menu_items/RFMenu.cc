@@ -13,10 +13,16 @@
 #include "modules/rf/rf_waterfall.h"
 #include "modules/rf/rf_protopirate.h"
 #include "modules/rf/rf_freq_analyzer.h"
+#if !defined(LITE_VERSION)
+#include "modules/others/rf_foxhunt.h"
+#endif
 
 void RFMenu::optionsMenu() {
     options = {
         {"Scan/copy",       [=]() { RFScan(); }       },
+#if !defined(LITE_VERSION)
+        {"RF Foxhunt",      rf_foxhunt_menu           },
+#endif
 #if !defined(LITE_VERSION) && !defined(BRUCE_COMPACT_CJK_FONT)
         {"Freq Analyzer",   rf_freq_analyzer          },
 #endif
