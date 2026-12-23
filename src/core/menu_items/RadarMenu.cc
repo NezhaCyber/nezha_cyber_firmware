@@ -4,7 +4,10 @@
 #include "core/display.h"
 #include "core/location_state.h"
 #include "core/utils.h"
+#include "modules/others/perimeter_tripwire.h"
 #include "modules/others/radar.h"
+#include "modules/others/rf_foxhunt.h"
+#include <sdkconfig.h>
 
 void RadarMenu::optionsMenu() {
     bool isStartup = (bruceConfig.startupApp == "Radar");
@@ -14,6 +17,10 @@ void RadarMenu::optionsMenu() {
         {"EW Threat Console",    []() { radar_setup(RADAR_INIT_BOTH, RADAR_VIEW_THREAT); }    },
         {"Intel Table",          []() { radar_setup(RADAR_INIT_BOTH, RADAR_VIEW_TABLE); }     },
         {"Spectrum / Fox-Hunt",  []() { radar_setup(RADAR_INIT_BOTH, RADAR_VIEW_FOX_SPEC); }  },
+        {"RF Foxhunt",           []() { rf_foxhunt_menu(); }                                  },
+#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+        {"Perimeter Tripwire",   []() { perimeter_tripwire_menu(); }                          },
+#endif
         {"Perimeter Watch 10m",  []() { radar_setup(RADAR_INIT_PERIMETER, RADAR_VIEW_SCOPE); }},
         {"Trackers & Alerts",    []() { radar_setup(RADAR_INIT_ALERTS, RADAR_VIEW_TABLE); }   },
         {"Locate / Triangulate", []() { radar_locate_setup(); }                               },
